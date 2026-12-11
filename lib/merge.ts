@@ -7,12 +7,11 @@
 //   people adding or editing different items both keep theirs;
 // - lists of plain values (sectors, thesis lines) are merged as sets: what each side added or
 //   removed is applied;
-// - other lists of objects (products, team, DD items…) are merged position by position, plus what
-//   each side appended at the end. A row edited on both sides is merged field by field only if it
-//   keeps its name (or holder, criterion, item…) on both; if only this browser renamed it, this
-//   browser's version of that row is kept. If the other side renamed it, or a side removed or
-//   reordered rows, the positions may no longer line up and this browser's list is kept as a whole
-//   (an edit is lost rather than moved onto another row, and no row is dropped or doubled).
+// - other lists of objects (products, team, DD items…) have no identity: each side's rows are first
+//   matched to the original rows — by name (or holder, criterion, item…), then unchanged rows, then a
+//   row edited or renamed in place (same position, still alike) — and then merged item by item as
+//   above. Rows added, removed or moved by either side are kept, removed or placed accordingly; a row
+//   that cannot be matched is treated as added, so it is never lost (at worst it shows twice).
 
 type Json = unknown;
 type Item = Record<string, Json>;
@@ -48,10 +47,7 @@ function mergeValue(base: Json, mine: Json, theirs: Json): Json {
       for (const field of ["id", "key"])
         if (keyed(mine, field) && keyed(theirs, field) && keyed(b, field)) return mergeBy(field, b, mine, theirs);
       if ([...b, ...mine, ...theirs].every(isPrimitive)) return mergeSet(b, mine, theirs);
-      if (mine.length >= b.length && theirs.length >= b.length) {
-        const merged = mergeByPosition(b, mine, theirs);
-        if (merged) return merged;
-      }
+      if ([...b, ...mine, ...theirs].every(isObj)) return mergeRows(b, mine, theirs);
     }
   }
   return mine; // both changed the same value: keep this browser's
@@ -68,33 +64,95 @@ function mergeSet(base: Json[], mine: Json[], theirs: Json[]): Json[] {
 // Fields that name a row (Person/Product/Competitor/DocumentLink, CapRow, UseOfFunds, ScoreCriterion,
 // DDItem, KpiPoint).
 const ROW_NAMES = ["name", "holder", "label", "criterion", "item", "month"];
-const keepsName = (b: Json, x: Json) =>
-  isObj(b) && isObj(x) && ROW_NAMES.some((f) => typeof b[f] === "string" && b[f] !== "" && b[f] === x[f]);
-const sameRow = (b: Json, m: Json, t: Json) =>
-  isObj(b) && isObj(m) && isObj(t) &&
-  ROW_NAMES.some((f) => typeof b[f] === "string" && b[f] !== "" && b[f] === m[f] && b[f] === t[f]);
-
-/**
- * Rows without an identity, when neither side removed any: merge row by row, then append both sides'
- * new rows. Null when the rows may have moved: a row equal to another position's original, or a row
- * both sides changed whose name the other side changed (it may have shifted there from another
- * position, edited: taking the other side's rows below it could then drop or double a row).
- */
-function mergeByPosition(base: Json[], mine: Json[], theirs: Json[]): Json[] | null {
-  const moved = (list: Json[]) => list.some((x, i) => i < base.length && !same(x, base[i]) && base.some((b, j) => j !== i && same(x, b)));
-  if (moved(mine) || moved(theirs)) return null;
-  const out: Json[] = [];
-  for (let i = 0; i < base.length; i++) {
-    const [b, m, t] = [base[i], mine[i], theirs[i]];
-    if (same(m, b)) out.push(t);
-    else if (same(t, b) || same(m, t)) out.push(m);
-    else if (sameRow(b, m, t)) out.push(mergeValue(b, m, t));
-    else if (keepsName(b, t)) out.push(m); // only this browser renamed it (or moved rows): keep this browser's
-    else return null;
+const nameOf = (x: Json): string | null => {
+  if (!isObj(x)) return null;
+  for (const f of ROW_NAMES) {
+    const v = x[f];
+    if (typeof v === "string" && v.trim()) return `${f}\u0000${v.trim().toLowerCase()}`;
   }
-  const mineNew = mine.slice(base.length);
-  const theirsNew = theirs.slice(base.length).filter((t) => !mineNew.some((m) => same(m, t)));
-  return [...out, ...mineNew, ...theirsNew];
+  return null;
+};
+const filled = (v: Json) => (typeof v === "string" && v.trim() !== "") || typeof v === "number" || typeof v === "boolean";
+/** `x` still looks like row `b`: `b` was blank, or they share a filled-in value (e.g. a renamed person keeps their role). */
+const alike = (b: Json, x: Json) =>
+  isObj(b) && isObj(x) && (!Object.values(b).some(filled) || Object.keys(b).some((k) => filled(b[k]) && same(b[k], x[k])));
+
+/** For each row of `side`, the index of the original row it is (possibly edited), or -1 if it was added. */
+function align(base: Json[], side: Json[]): number[] {
+  const at = side.map(() => -1);
+  const used = new Set<number>();
+  const count = (list: Json[], k: string) => list.filter((x) => nameOf(x) === k).length;
+  // 1. Same name, unique on both sides.
+  side.forEach((x, i) => {
+    const k = nameOf(x);
+    if (!k || count(side, k) !== 1 || count(base, k) !== 1) return;
+    const j = base.findIndex((b) => nameOf(b) === k);
+    at[i] = j;
+    used.add(j);
+  });
+  // 2. Unchanged rows.
+  side.forEach((x, i) => {
+    if (at[i] >= 0) return;
+    const j = base.findIndex((b, n) => !used.has(n) && same(b, x));
+    if (j >= 0) {
+      at[i] = j;
+      used.add(j);
+    }
+  });
+  // 3. Edited or renamed in place: the original row at the same position, if it is not elsewhere and
+  //    the row still looks like it.
+  side.forEach((x, i) => {
+    if (at[i] >= 0 || i >= base.length || used.has(i)) return;
+    const k = nameOf(base[i]);
+    if (k && side.some((y) => nameOf(y) === k)) return;
+    const kx = nameOf(x);
+    if (kx && base.some((b, n) => n !== i && nameOf(b) === kx)) return;
+    if (alike(base[i], x)) {
+      at[i] = i;
+      used.add(i);
+    }
+  });
+  return at;
+}
+
+/** Rows without an identity: matched to the original rows (align), then merged item by item. */
+function mergeRows(base: Json[], mine: Json[], theirs: Json[]): Json[] {
+  const am = align(base, mine);
+  const at = align(base, theirs);
+  const idM = am.map((j, i) => (j >= 0 ? `b${j}` : `m${i}`));
+  const idT = at.map((j, i) => (j >= 0 ? `b${j}` : `t${i}`));
+  // A row both sides added (same name or same content) is one row.
+  at.forEach((j, i) => {
+    if (j >= 0) return;
+    const k = nameOf(theirs[i]);
+    const x = mine.findIndex((m, n) => am[n] < 0 && !idT.includes(idM[n]) && (same(m, theirs[i]) || (!!k && nameOf(m) === k)));
+    if (x >= 0) idT[i] = idM[x];
+  });
+  const B = new Map(base.map((b, j) => [`b${j}`, b]));
+  const M = new Map(mine.map((m, i) => [idM[i], m]));
+  const T = new Map(theirs.map((t, i) => [idT[i], t]));
+  const out: { id: string; v: Json }[] = [];
+  mine.forEach((m, i) => {
+    const id = idM[i];
+    const b = B.get(id);
+    if (T.has(id)) out.push({ id, v: mergeValue(b, m, T.get(id)) });
+    else if (b === undefined) out.push({ id, v: m }); // I added it
+    else if (!same(m, b)) out.push({ id, v: m }); // they removed it but I changed it: keep mine
+    // else: they removed it and I did not touch it → drop
+  });
+  // Rows only they have: added by them (kept, near their position) or removed by me (dropped, unless
+  // they changed it).
+  theirs.forEach((t, i) => {
+    const id = idT[i];
+    if (M.has(id)) return;
+    const b = B.get(id);
+    if (b !== undefined && same(b, t)) return; // I removed it
+    const prev = idT.slice(0, i).reverse().find((x) => out.some((o) => o.id === x));
+    let pos = prev ? out.findIndex((o) => o.id === prev) + 1 : 0;
+    while (prev && pos < out.length && out[pos].id.startsWith("m")) pos++; // after rows I added there
+    out.splice(pos, 0, { id, v: t });
+  });
+  return out.map((o) => o.v);
 }
 
 function mergeBy(field: string, base: Item[], mine: Item[], theirs: Item[]): Json {

@@ -1,8 +1,10 @@
 // Save receipts. The browser gives each dossier save an id (header X-Save-Id); once the save has been
 // applied, the id is recorded here. A page that closed while a save was on its way never saw the
 // answer: at its next load it asks which of those saves went through, so the work it kept is replayed
-// on top of the right copy (lib/store.tsx). Stored in the activity-log table, hidden from Activity,
-// and kept for 35 days (the browser drops unsaved work after 30).
+// on top of the right copy (lib/store.tsx). A receipt is proof that a save was applied; its absence
+// is not proof of the contrary (it is written after the save, and may fail). Stored in the
+// activity-log table, hidden from Activity, and kept for 35 days (the browser drops unsaved work
+// after 30).
 import "server-only";
 import { pg } from "@/lib/supabase";
 import { actorOf, logEvent } from "./audit";
@@ -15,7 +17,7 @@ const ID = /^[A-Za-z0-9_-]{16,64}$/;
 
 export const validSaveId = (v: unknown): v is string => typeof v === "string" && ID.test(v);
 
-/** Records that save `saveId` was applied. Never throws: a missing receipt only makes a later replay more careful. */
+/** Records that save `saveId` was applied. Never throws: without a receipt a later replay treats the save as uncertain. */
 export async function recordSave(saveId: string | null | undefined, dossierId: string, rev: number | null, s: Session) {
   if (!validSaveId(saveId)) return;
   try {
