@@ -11,7 +11,7 @@
 // Tabs of the same browser follow each other's changes instead of overwriting them.
 import { usePathname } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { merge3, same } from "./merge";
+import { merge3, ownBase, same } from "./merge";
 import { emptyStartup, normalizeStartup } from "./model";
 import { withRowIds } from "./rowid";
 import { withStageHistory } from "./process";
@@ -105,12 +105,25 @@ export interface PendingEntry {
 
 export interface SaveTry {
   id?: string;
+  ids?: string[]; // other saves that carried the same copy
   rev: number | null;
-  data?: Startup;
+  data?: Startup; // the copy it carried, if not the entry's `data` (whole: earlier format)
+  set?: Record<string, unknown>; // or: the entry's `data` with these top-level fields…
+  unset?: string[]; // …and without these
 }
 
-const triesOf = (e: PendingEntry): SaveTry[] =>
-  Array.isArray(e.tries) ? e.tries : e.sent || e.sentId ? [{ id: e.sentId, rev: e.sentRev ?? null, data: e.sentData }] : [];
+const idsOf = (t: SaveTry) => [t.id, ...(Array.isArray(t.ids) ? t.ids : [])].filter((x): x is string => typeof x === "string");
+const triesOf = (e: PendingEntry): SaveTry[] => {
+  if (!Array.isArray(e.tries)) return e.sent || e.sentId ? [{ id: e.sentId, rev: e.sentRev ?? null, data: e.sentData }] : [];
+  return e.tries
+    .filter((t) => !!t && typeof t === "object")
+    .map((t) => {
+      if ((!t.set && !t.unset) || !e.data) return t;
+      const data: Record<string, unknown> = { ...e.data, ...(t.set ?? {}) };
+      for (const k of t.unset ?? []) delete data[k];
+      return { ...t, data: data as unknown as Startup };
+    });
+};
 
 // Replayed later than this, an edit only fills fields nobody else changed meanwhile: on fields both
 // sides changed, the server's (newer) value stays, and a company deleted meanwhile stays deleted.
@@ -312,7 +325,7 @@ export function replayJournal(
       let went: boolean | null = null;
       for (const t of [...tries].reverse()) {
         const copy = t.data ? normalizeStartup(t.data) : mine;
-        if ((srv && same(srv, copy)) || (t.id && landed?.has(t.id))) {
+        if ((srv && same(srv, copy)) || idsOf(t).some((x) => landed?.has(x))) {
           went = true;
           sentCopy = copy;
           break;
@@ -337,10 +350,13 @@ export function replayJournal(
         cur = mine;
       } else {
         const unchanged = srv != null && e.rev != null && srvRev === e.rev;
-        const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(id, mine.name));
-        // Cannot tell whether it went through: where both sides changed, the server's values stay.
-        const mineWins = !(wasSent && went === null && srv) && (unchanged || fresh || !srv);
-        cur = normalizeStartup(mineWins ? merge3(from, mine, cur) : merge3(from, cur, mine));
+        let from: unknown = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(id, mine.name));
+        // Cannot tell whether it went through: where both sides changed, the server's values stay,
+        // except values it holds that one of these saves carried: those are ours (see ownBase).
+        const unsure = wasSent && went === null && !!srv;
+        if (unsure) from = ownBase(from, cur, tries.map((t) => (t.data ? normalizeStartup(t.data) : mine)));
+        const mineWins = !unsure && (unchanged || fresh || !srv);
+        cur = normalizeStartup(mineWins ? merge3(from as Startup, mine, cur) : merge3(from as Startup, cur, mine));
       }
       at = e.at;
       applied = true;
@@ -368,7 +384,7 @@ const parse = (json: string | undefined): Startup | null => (json ? (JSON.parse(
 function settle(tries: Attempt[] | undefined, theirs: Startup, receipts?: Set<string> | null): { landed: Startup | null; unsureOnly: boolean } {
   if (!tries?.length) return { landed: null, unsureOnly: false };
   const newest = [...tries].reverse();
-  const proven = newest.find((a) => receipts?.has(a.saveId));
+  const proven = newest.find((a) => attemptIds(a).some((x) => receipts?.has(x)));
   if (proven) return { landed: normalizeStartup(JSON.parse(proven.body)), unsureOnly: false };
   for (const a of newest) {
     const copy = normalizeStartup(JSON.parse(a.body));
@@ -381,7 +397,7 @@ function settle(tries: Attempt[] | undefined, theirs: Startup, receipts?: Set<st
 async function receiptsFor(id: string, tries: Attempt[] | undefined): Promise<Set<string> | null> {
   if (!tries?.length) return null;
   try {
-    const json = await api(`/api/dossiers?ids=${encodeURIComponent(id)}&saves=${tries.map((a) => a.saveId).join(",")}`);
+    const json = await api(`/api/dossiers?ids=${encodeURIComponent(id)}&saves=${askIds(tries).join(",")}`);
     return Array.isArray(json.landed) ? new Set<string>(json.landed.filter((x: unknown) => typeof x === "string")) : null;
   } catch (e) {
     if (e instanceof SignedOut) throw e;
@@ -395,8 +411,22 @@ async function receiptsFor(id: string, tries: Attempt[] | undefined): Promise<Se
  */
 const withIds = (prev: Startup | undefined, next: Startup) => withRowIds(next, prev ? "new" : "content");
 
-/** One save request: its id, the revision it was based on and the copy it carried. */
-type Attempt = { saveId: string; rev: number | null; body: string };
+// A save: its id, the revision it was based on, the copy it carried; `also`: later saves of the same
+// copy (with no answer either); `keys`: that copy's top-level fields as JSON (for the journal).
+type Attempt = { saveId: string; rev: number | null; body: string; also?: string[]; keys?: Record<string, string> };
+const attemptIds = (a: Attempt) => [a.saveId, ...(a.also ?? [])];
+/** The ids to ask receipts for, at most 100: each save's own id first (the server reads 100). */
+const askIds = (tries: Attempt[]) => [...tries.map((a) => a.saveId), ...tries.flatMap((a) => a.also ?? [])].slice(0, 100);
+const sentCopies = (tries: Attempt[] | undefined) => (tries ?? []).map((a) => normalizeStartup(JSON.parse(a.body)));
+
+/** A save's copy as the top-level fields in which it differs from `data` (keeps the journal small). */
+function patchOf(a: Attempt, data: Record<string, unknown>, dataKeys: Record<string, string>): Pick<SaveTry, "set" | "unset"> {
+  a.keys ??= Object.fromEntries(Object.entries(JSON.parse(a.body) as Record<string, unknown>).map(([k, v]) => [k, JSON.stringify(v)]));
+  const set: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(a.keys)) if (dataKeys[k] !== v) set[k] = JSON.parse(v);
+  const unset = Object.keys(data).filter((k) => !(k in a.keys!));
+  return { ...(Object.keys(set).length ? { set } : {}), ...(unset.length ? { unset } : {}) };
+}
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [startups, setStartups] = useState<Startup[]>([]);
@@ -459,7 +489,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const fl = inflight.current.get(id);
       const attempts = [...(unsure.current.get(id) ?? []), ...(fl ? [fl] : [])];
       const json = JSON.stringify(data);
-      const tries: SaveTry[] = attempts.map((a) => ({ id: a.saveId, rev: a.rev, ...(a.body === json ? {} : { data: JSON.parse(a.body) as Startup }) }));
+      const obj = data as unknown as Record<string, unknown>;
+      let dataKeys: Record<string, string> | null = null;
+      const tries: SaveTry[] = attempts.map((a) => ({
+        id: a.saveId,
+        ...(a.also?.length ? { ids: a.also } : {}),
+        rev: a.rev,
+        ...(a.body === json ? {} : patchOf(a, obj, (dataKeys ??= Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, JSON.stringify(v)]))))),
+      }));
       const last = attempts[attempts.length - 1];
       const legacy = last && last.body === json ? { sent: true, sentRev: last.rev } : {}; // read by earlier versions
       entries.push({ ...stamp(id), ...legacy, ...(tries.length ? { tries } : {}), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
@@ -489,11 +526,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // Saves an earlier visit never saw answered: ask whether they went through.
       const asked = [
         ...new Set(
-          readJournal()
-            .flatMap((e) => triesOf(e).map((t) => t.id))
-            .filter((x): x is string => typeof x === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(x)),
+          [...readJournal().flatMap((e) => triesOf(e).map((t) => t.id)), ...readJournal().flatMap((e) => triesOf(e).flatMap((t) => idsOf(t).slice(1)))].filter(
+            (x): x is string => typeof x === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(x),
+          ),
         ),
-      ].slice(-100);
+      ].slice(0, 100);
       try {
         const json = await api(asked.length ? `/api/dossiers?saves=${asked.map(encodeURIComponent).join(",")}` : "/api/dossiers");
         if (json.configured) {
@@ -638,15 +675,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // The copies this browser's edits started from, read now: remember() below replaces them before
     // React runs the update. Same for saves of ours that got no answer (see settle).
     const baseOf = new Map(list.map((t) => [t.id, bases.current.get(t.id)]));
-    const triesOf = new Map(list.map((t) => [t.id, unsure.current.get(t.id)]));
+    const triesFor = new Map(list.map((t) => [t.id, unsure.current.get(t.id)]));
     setStartups((cur) => {
       let next = [...cur];
       for (const theirs of list) {
         const i = next.findIndex((x) => x.id === theirs.id);
         if (i >= 0 && pending.current.has(theirs.id)) {
-          const { landed, unsureOnly } = settle(triesOf.get(theirs.id), theirs, receipts);
+          const { landed, unsureOnly } = settle(triesFor.get(theirs.id), theirs, receipts);
           const base = landed ?? parse(baseOf.get(theirs.id)) ?? normalizeStartup(emptyStartup(theirs.id, next[i].name));
-          next[i] = normalizeStartup(unsureOnly ? merge3(base, theirs, next[i]) : merge3(base, next[i], theirs));
+          next[i] = normalizeStartup(
+            unsureOnly ? merge3(ownBase(base, theirs, sentCopies(triesFor.get(theirs.id))) as Startup, theirs, next[i]) : merge3(base, next[i], theirs),
+          );
           // The unsaved work now starts from their copy (idempotent: React may run this twice). Earlier
           // saves with no answer are settled by it: either in it, or refused (based on an older revision).
           pending.current.set(theirs.id, theirs);
@@ -680,12 +719,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const body = JSON.stringify(s);
       const attempt: Attempt = { saveId: newSaveId(), rev: rev ?? null, body };
       inflight.current.set(id, attempt);
-      // No answer, or a server error: it may still have been applied. Kept until a save is confirmed.
-      // At most 5: the first (based on the same revision as the rest, it is the one most likely to have
-      // gone through) and the latest.
+      // No answer, or a server error: it may still have been applied. Kept until a save is confirmed or
+      // the server copy settles it. The same copy sent again counts once; at most 30 different ones
+      // (the first, and the latest).
       const maybe = () => {
-        const all = [...(unsure.current.get(id) ?? []), attempt];
-        unsure.current.set(id, all.length > 5 ? [all[0], ...all.slice(-4)] : all);
+        const list = unsure.current.get(id) ?? [];
+        const twin = list.find((a) => a.body === attempt.body);
+        if (twin) twin.also = [...(twin.also ?? []), attempt.saveId].slice(-10);
+        else unsure.current.set(id, list.length >= 30 ? [list[0], ...list.slice(-28), attempt] : [...list, attempt]);
       };
       let res: Response;
       let json: { rev?: number; error?: string; conflict?: boolean; data?: unknown };
@@ -719,18 +760,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         continue;
       }
       const theirs = normalizeStartup(json.data);
+      // A save of ours that got no answer may be in their copy. If it is exactly their copy, or its
+      // receipt says so, it went through: start from it. If that cannot be told, their values stay
+      // where both sides changed, except those our saves carried (see ownBase).
+      const tries = unsure.current.get(id);
+      let { landed, unsureOnly } = settle(tries, theirs);
+      if (unsureOnly) ({ landed, unsureOnly } = settle(tries, theirs, await receiptsFor(id, tries)));
+      // Read only now: what was typed while the receipts were asked for is part of it.
+      if (pendingDel.current.has(id)) return;
       const base = bases.current.get(id);
       const mine = latest.current.find((x) => x.id === id);
       if (!mine) return; // deleted here meanwhile
       // Created on both sides at once: what each side filled in is kept (this browser wins ties).
-      let from = base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs;
-      // A save of ours that got no answer may be in their copy. If it is exactly their copy, it went
-      // through: start from it. If that cannot be told, their values stay where both sides changed.
-      const tries = unsure.current.get(id);
-      let { landed, unsureOnly } = settle(tries, theirs);
-      if (unsureOnly) ({ landed, unsureOnly } = settle(tries, theirs, await receiptsFor(id, tries)));
-      if (landed) from = landed;
-      const merged = normalizeStartup(unsureOnly ? merge3(from, theirs, mine) : merge3(from, mine, theirs));
+      const from = landed ?? (base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs);
+      const merged = normalizeStartup(unsureOnly ? merge3(ownBase(from, theirs, sentCopies(tries)) as Startup, theirs, mine) : merge3(from, mine, theirs));
       if (typeof json.rev === "number") revs.current.set(id, json.rev);
       else revs.current.delete(id);
       bases.current.set(id, JSON.stringify(theirs));
@@ -900,9 +943,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const changed = Object.keys(server).filter((id) => revs.current.get(id) !== server[id] && !pendingDel.current.has(id));
           const gone = [...revs.current.keys()].filter((id) => !(id in server));
           // Saves of ours with no answer, to those companies: ask whether they went through (see settle).
-          const asked = changed.flatMap((id) => (pending.current.has(id) ? (unsure.current.get(id) ?? []).map((a) => a.saveId) : []));
+          const asked = askIds(changed.flatMap((id) => (pending.current.has(id) ? (unsure.current.get(id) ?? []) : [])));
           const json = changed.length
-            ? await api(`/api/dossiers?ids=${changed.slice(0, 200).join(",")}${asked.length ? `&saves=${asked.slice(-100).join(",")}` : ""}`)
+            ? await api(`/api/dossiers?ids=${changed.slice(0, 200).join(",")}${asked.length ? `&saves=${asked.join(",")}` : ""}`)
             : { dossiers: [], revs: {} };
           const receipts = Array.isArray(json.landed) ? new Set<string>(json.landed.filter((x: unknown) => typeof x === "string")) : null;
           adopt((json.dossiers as unknown[]).map(normalizeStartup), json.revs ?? {}, gone, receipts);

@@ -10,6 +10,8 @@
 //   content. What each side added is kept, what one side removed is removed unless the other side
 //   changed it, an item both changed is merged field by field, and a reorder made on one side only is
 //   kept. An item both sides added is merged so that a value filled in on one side beats an empty one.
+//   A row saved before rids existed and edited by an older version of the app (which leaves it without
+//   a rid) is still recognized by its name.
 
 import { canon, rowIds } from "./rowid";
 
@@ -42,16 +44,101 @@ function mergeValue(base: Json, mine: Json, theirs: Json): Json {
   if (Array.isArray(mine) && Array.isArray(theirs)) {
     const b = Array.isArray(base) ? base : base === undefined || base === null ? [] : null;
     if (b) {
-      for (const field of ["id", "key"])
-        if (keyed(mine, field) && keyed(theirs, field) && keyed(b, field)) {
-          const ids = (list: Item[]) => unique(list.map((x) => x[field] as string));
-          return mergeItems(entries(b, ids(b)), entries(mine, ids(mine)), entries(theirs, ids(theirs)));
-        }
+      const ids = identities([b, mine, theirs]);
+      if (ids) {
+        const eb = entries(b, ids[0]);
+        const rows = ids.kind === "row";
+        // Rows: one an older version left without a rid, edited, is matched to its original by name.
+        const side = (list: Json[], i: number) => (rows ? byName(eb, entries(list, ids[i])) : entries(list, ids[i]));
+        return mergeItems(eb, side(mine, 1), side(theirs, 2));
+      }
       if ([...b, ...mine, ...theirs].every(isPrimitive)) return mergeSet(b, mine, theirs);
-      if ([...b, ...mine, ...theirs].every(isObj)) return mergeItems(entries(b, rowIds(b)), entries(mine, rowIds(mine)), entries(theirs, rowIds(theirs)));
     }
   }
   return mine; // both changed the same value: keep this browser's
+}
+
+/**
+ * The identity of each item of these lists, if they are lists of items: by `id` or `key` when every
+ * item of every list has one, else (lists of objects) by row identity (lib/rowid.ts).
+ */
+function identities(lists: Json[][]): (string[][] & { kind: "field" | "row" }) | null {
+  for (const field of ["id", "key"])
+    if (lists.every((l) => keyed(l, field))) return Object.assign(lists.map((l) => unique(l.map((x) => (x as Item)[field] as string))), { kind: "field" as const });
+  if (lists.every((l) => l.every(isObj))) return Object.assign(lists.map((l) => rowIds(l)), { kind: "row" as const });
+  return null;
+}
+
+// Fields that name a row (person, product, competitor, document; cap-table holder; use-of-funds label;
+// scoring criterion; DD item; KPI month).
+const ROW_NAMES = ["name", "holder", "label", "criterion", "item", "month"];
+const nameOf = (x: Json): string | null => {
+  if (!isObj(x)) return null;
+  for (const f of ROW_NAMES) {
+    const v = x[f];
+    if (typeof v === "string" && v.trim()) return `${f}\u0000${v.trim().toLowerCase()}`;
+  }
+  return null;
+};
+/**
+ * Rows of `side` with an identity derived from content ("c…", i.e. saved without a rid) that is not in
+ * `base`, while a row of `base` with the same name is missing from `side`: an older version of the app
+ * edited that row (changing its content, so its derived identity). Matched to it when the name is
+ * unique among such rows on both sides; it then takes the original row's rid.
+ */
+function byName(base: Entry[], side: Entry[]): Entry[] {
+  const inBase = new Set(base.map(([id]) => id));
+  const inSide = new Set(side.map(([id]) => id));
+  const lostB = base.filter(([id]) => !inSide.has(id));
+  const newS = side.filter(([id]) => !inBase.has(id) && id.startsWith("c"));
+  if (!lostB.length || !newS.length) return side;
+  const count = (list: Entry[], k: string) => list.filter(([, v]) => nameOf(v) === k).length;
+  return side.map(([id, v]) => {
+    const k = inBase.has(id) || !id.startsWith("c") ? null : nameOf(v);
+    if (!k || count(newS, k) !== 1 || count(lostB, k) !== 1) return [id, v];
+    const [bid, bv] = lostB.find(([, x]) => nameOf(x) === k)!;
+    const rest = withoutRid(v) as Item;
+    return [bid, isObj(bv) && typeof bv.rid === "string" ? { ...rest, rid: bv.rid } : rest];
+  });
+}
+
+/**
+ * For a merge with saves of ours that may or may not have gone through (no answer was seen): `base`
+ * with, wherever the server copy `theirs` holds a value one of those saves carried (`sent`), that
+ * value, and the rows those saves added. Merged with the server winning where both sides changed,
+ * such values then count as ours: what was typed (or removed) after them is kept, while what only
+ * the server has, perhaps a teammate's change made after our save, still wins.
+ */
+export function ownBase(base: Json, theirs: Json, sent: Json[]): Json {
+  if (!sent.length) return base;
+  if (sent.some((x) => same(x, theirs))) return theirs;
+  if (isObj(theirs)) {
+    const b = isObj(base) ? base : {};
+    const out: Item = { ...b };
+    for (const k of Object.keys(theirs)) {
+      const v = ownBase(b[k], theirs[k], sent.flatMap((x) => (isObj(x) && x[k] !== undefined ? [x[k]] : [])));
+      if (v === undefined) delete out[k];
+      else out[k] = v;
+    }
+    return isObj(base) || Object.keys(out).length ? out : base;
+  }
+  const b = Array.isArray(base) ? base : base === undefined || base === null ? [] : null;
+  const lists = sent.filter((x): x is Json[] => Array.isArray(x));
+  if (!b || !Array.isArray(theirs)) return base;
+  const ids = identities([b, theirs, ...lists]);
+  if (!ids) return base;
+  const sentById = new Map<string, Json[]>();
+  lists.forEach((l, n) => l.forEach((x, i) => sentById.set(ids[n + 2][i], [...(sentById.get(ids[n + 2][i]) ?? []), x])));
+  const T = new Map(entries(theirs, ids[1]));
+  const out: Entry[] = entries(b, ids[0]).map(([id, x]) => [id, T.has(id) ? ownBase(x, T.get(id), sentById.get(id) ?? []) : x]);
+  // Rows our saves added (in the server copy, so one went through), placed as there.
+  theirs.forEach((t, i) => {
+    const id = ids[1][i];
+    if (out.some(([x]) => x === id) || !sentById.has(id)) return;
+    const prev = ids[1].slice(0, i).reverse().find((x) => out.some(([y]) => y === x));
+    out.splice(prev ? out.findIndex(([y]) => y === prev) + 1 : 0, 0, [id, ownBase(undefined, t, sentById.get(id)!)]);
+  });
+  return out.map(([, x]) => x);
 }
 
 /** Lists of plain values: keep my order, drop what they removed, add what they added. */
@@ -75,8 +162,9 @@ function unique(ids: string[]): string[] {
   });
 }
 
-const blank = (v: Json) =>
-  v === undefined || v === null || v === "" || v === 0 || v === false || (Array.isArray(v) && !v.length) || (isObj(v) && !Object.keys(v).length);
+// Not filled in: nothing at all, then a 0 or false (often a default, but a typed 0 beats an empty value).
+const empty = (v: Json) => v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length) || (isObj(v) && !Object.keys(v).length);
+const unset = (v: Json) => v === 0 || v === false;
 /** For an item both sides added: a base in which empty values count as "not filled in yet". */
 function blankBase(m: Json, t: Json): Json {
   if (isObj(m) && isObj(t)) {
@@ -87,8 +175,10 @@ function blankBase(m: Json, t: Json): Json {
     }
     return out;
   }
-  if (blank(m)) return m;
-  if (blank(t)) return t;
+  if (empty(m)) return m;
+  if (empty(t)) return t;
+  if (unset(m)) return m;
+  if (unset(t)) return t;
   return undefined;
 }
 
