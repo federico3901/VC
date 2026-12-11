@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { landedSaves } from "@/lib/server/receipts";
 import { requireSession, sameOrigin } from "@/lib/server/session";
 import { getDossiers, insertMissingDossiers, listDossiers, listRevs, PgError, supabaseConfig, validId } from "@/lib/supabase";
 
@@ -7,6 +8,7 @@ export const dynamic = "force-dynamic";
 // GET: all dossiers from Supabase. `configured: false` means the app keeps using browser storage.
 //   ?revs=1     → only { id: revision } (cheap: the browser polls it to pick up others' changes)
 //   ?ids=a,b    → just those dossiers
+//   ?saves=x,y  → also `landed`: which of these saves (X-Save-Id) were applied (null: cannot tell)
 // `revs` is present once the database has revision numbers (supabase/schema.sql).
 // `you` identifies the account (or the team password), so unsaved work is replayed only for its author.
 export async function GET(req: Request) {
@@ -26,6 +28,8 @@ export async function GET(req: Request) {
       }
     }
     const ids = params.get("ids")?.split(",").filter(validId);
+    const saveIds = params.get("saves")?.split(",");
+    const landed = saveIds ? landedSaves(saveIds) : null;
     let hasRev = true;
     let rows;
     try {
@@ -41,6 +45,7 @@ export async function GET(req: Request) {
       you: s.kind === "user" ? `u:${s.user.id}` : "team",
       dossiers: rows.map((r) => r.data),
       ...(hasRev ? { revs: Object.fromEntries(rows.map((r) => [r.id, r.rev ?? 0])) } : {}),
+      ...(landed ? { landed: await landed } : {}),
     });
   } catch (e) {
     return NextResponse.json({ configured: true, error: (e as Error).message, dossiers: [] }, { status: 502 });

@@ -11,7 +11,7 @@
 // Tabs of the same browser follow each other's changes instead of overwriting them.
 import { usePathname } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { merge3 } from "./merge";
+import { merge3, same } from "./merge";
 import { emptyStartup, normalizeStartup } from "./model";
 import { withStageHistory } from "./process";
 import { sampleStartups } from "./sample";
@@ -95,8 +95,13 @@ export interface PendingEntry {
   data?: Startup;
   base?: Startup | null; // the copy the edit started from (null: created here)
   rev?: number | null; // its server revision (null: unknown, e.g. created here or made offline)
-  sent?: boolean; // a save or delete was on its way when this was written: it may have gone through
-  sentRev?: number | null; // the revision that request was based on
+  // A save of this company was on its way when this was written (it may have gone through after the
+  // page was gone): its id (the server keeps a receipt of applied saves), the revision it was based on,
+  // and the copy it carried when edits were made after it left (else `data` itself, and `sent`).
+  sentId?: string;
+  sentRev?: number | null;
+  sentData?: Startup;
+  sent?: boolean; // exactly `data` was on its way (also written by earlier versions, without `sentId`)
 }
 
 // Replayed later than this, an edit only fills fields nobody else changed meanwhile: on fields both
@@ -143,6 +148,27 @@ function liveTabs(): Set<string> {
 export const YOU = `${KEY}.you`;
 const REVS = `${KEY}.revs`;
 
+/** Remembers the server revisions this tab last confirmed (the newest wins when tabs disagree). */
+function cacheRevs(own: Map<string, number>) {
+  try {
+    const old = JSON.parse(localStorage.getItem(REVS) || "{}") as Record<string, unknown>;
+    const next: Record<string, number> = {};
+    for (const [id, rev] of own) {
+      const o = old && typeof old === "object" ? old[id] : undefined;
+      next[id] = typeof o === "number" && o > rev ? o : rev;
+    }
+    localStorage.setItem(REVS, JSON.stringify(next));
+  } catch {}
+}
+
+const newSaveId = () => {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
+  }
+};
+
 function readJournal(): PendingEntry[] {
   const out: PendingEntry[] = [];
   try {
@@ -186,14 +212,25 @@ function writeJournal(mine: PendingEntry[], others?: PendingEntry[]) {
  * Applies work left in the journal to the list just loaded from the server. Per company, entries are
  * taken in the order they were made, and the newest decides between saving and deleting.
  * - The edit is merged into the server copy: it wins on fields both sides changed if nobody changed
- *   the company since, or if it is recent; else the server's values stay. A save that was on its way
- *   when the page closed (`sent`) may have gone through: once the company changed since, the
- *   server's values stay too (re-applying what went through changes nothing; what did not is added).
+ *   the company since, or if it is recent; else the server's values stay.
+ * - A save that was on its way when the page closed may have gone through. `landed` says, per save
+ *   id, whether the server has a receipt for it (ids not asked about are missing). If it went through,
+ *   only what was edited after it left is applied, on top of the copy it carried (so what others
+ *   changed after it, reverts included, stays), and a company deleted after it stays deleted. If it
+ *   did not, the edit is applied as above. If that cannot be told, the server's values stay on fields
+ *   both sides changed, and an existing company deleted meanwhile stays deleted.
  * - A company that was deleted meanwhile is re-created only by recent work; a company created here
  *   always is (it may never have reached the server).
  * - A deletion is applied only if the company is still at the revision that was deleted.
  */
-export function replayJournal(entries: PendingEntry[], start: Startup[], server: Startup[], revMap: Record<string, number> | undefined, now: number) {
+export function replayJournal(
+  entries: PendingEntry[],
+  start: Startup[],
+  server: Startup[],
+  revMap: Record<string, number> | undefined,
+  now: number,
+  landed?: Map<string, boolean> | null,
+) {
   let list = [...start];
   const saves = new Map<string, { base: Startup | null; rev: number | null; at?: string }>();
   const deletes = new Map<string, number>();
@@ -219,20 +256,36 @@ export function replayJournal(entries: PendingEntry[], start: Startup[], server:
       const mine = normalizeStartup(e.data);
       if (mine.sample) continue;
       const fresh = age(e) < FRESH_MS;
-      const unchanged = srv != null && e.rev != null && srvRev === e.rev;
-      const mayHaveLanded = !!e.sent && srv != null && srvRev !== e.sentRev;
-      if (!cur) {
-        if (e.base && !fresh) continue; // deleted meanwhile, and this is old work
+      // Did the save that was on its way go through? null: none was, or it cannot be told.
+      const wasSent = !!e.sentId || !!e.sent;
+      const sentCopy = e.sentData ? normalizeStartup(e.sentData) : mine;
+      let went: boolean | null = null;
+      if (wasSent) {
+        if (srv && same(srv, sentCopy)) went = true; // the server has exactly that copy
+        else if (srv && e.sentRev != null && srvRev === e.sentRev) went = false; // nothing was saved since it left
+        else if (e.sentId && landed?.has(e.sentId)) went = landed.get(e.sentId)!;
+      }
+      if (went === true) {
+        if (!cur) continue; // deleted after it went through: stays deleted
+        // Only what was edited after it left is still to apply.
+        const mineWins = (srv != null && same(srv, sentCopy)) || fresh;
+        cur = normalizeStartup(mineWins ? merge3(sentCopy, mine, cur) : merge3(sentCopy, cur, mine));
+      } else if (!cur) {
+        // Deleted meanwhile: re-created by recent work, or by a company created here; not by old work,
+        // nor when a save of it may have gone through before the deletion.
+        if (e.base && (!fresh || (wasSent && went === null))) continue;
         cur = mine;
       } else {
+        const unchanged = srv != null && e.rev != null && srvRev === e.rev;
         const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(id, mine.name));
-        const mineWins = !mayHaveLanded && (unchanged || fresh || !srv);
+        // Cannot tell whether it went through: where both sides changed, the server's values stay.
+        const mineWins = !(wasSent && went === null && srv) && (unchanged || fresh || !srv);
         cur = normalizeStartup(mineWins ? merge3(from, mine, cur) : merge3(from, cur, mine));
       }
       at = e.at;
       applied = true;
     }
-    if (!applied || !cur || (srv && JSON.stringify(cur) === JSON.stringify(srv))) continue;
+    if (!applied || !cur || (srv && same(cur, srv))) continue;
     const next = cur;
     list = list.some((x) => x.id === id) ? list.map((x) => (x.id === id ? next : x)) : [next, ...list];
     saves.set(id, { base: srv ?? null, rev: srvRev ?? null, at });
@@ -260,7 +313,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const dirty = useRef(new Set<string>()); // ids to upsert
   const deleted = useRef(new Set<string>()); // ids to delete
   const saving = useRef(new Set<string>()); // ids with a save or delete on its way (one at a time per id)
-  const inflight = useRef(new Map<string, string>()); // the body of the save on its way, per id
+  const inflight = useRef(new Map<string, { body: string; saveId: string; rev: number | null }>()); // the save on its way, per id
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saves = useRef(0); // counts saves, so a refresh can tell its snapshot predates one
   const unloading = useRef(false); // the page is going away: send what is left with keepalive
@@ -302,12 +355,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     for (const [id, base] of pending.current) {
       const data = latest.current.find((x) => x.id === id);
       if (!data) continue;
-      // Marked as sent only if exactly this copy is on its way (not edits made after the send).
-      const sent = inflight.current.get(id) === JSON.stringify(data) ? { sent: true, sentRev: revs.current.get(id) ?? null } : {};
+      // A save on its way: its id, and the copy it carries if edits were made after it left.
+      const fl = inflight.current.get(id);
+      const sent = fl
+        ? { sentId: fl.saveId, sentRev: fl.rev, ...(fl.body === JSON.stringify(data) ? { sent: true } : { sentData: JSON.parse(fl.body) as Startup }) }
+        : {};
       entries.push({ ...stamp(id), ...sent, kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
     }
     for (const id of pendingDel.current) entries.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null });
     writeJournal(entries, others);
+    // Revisions as confirmed so far (also after a save, which changes no company here): an offline
+    // deletion later applies only to the copy that was seen.
+    if (backendRef.current === "supabase") cacheRevs(revs.current);
   }, []);
 
   // ---- initial load ----
@@ -320,8 +379,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     started.current = true;
     (async () => {
       const local = readLocal();
+      // Saves that were on their way when an earlier visit closed: ask whether they went through.
+      const asked = [...new Set(readJournal().map((e) => e.sentId).filter((x): x is string => typeof x === "string"))].slice(0, 100);
       try {
-        const json = await api("/api/dossiers");
+        const json = await api(asked.length ? `/api/dossiers?saves=${asked.map(encodeURIComponent).join(",")}` : "/api/dossiers");
         if (json.configured) {
           const server: Startup[] = (json.dossiers as unknown[]).map(normalizeStartup);
           remember(server, json.revs);
@@ -357,7 +418,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const ofLiveTab = (e: PendingEntry) => alive.has(e.tab);
           const replay = journal.filter((e) => !ofLiveTab(e) && !expired(e) && mineToReplay(e));
           const keep = journal.filter((e) => ofLiveTab(e) || (!expired(e) && !mineToReplay(e)));
-          const r = replayJournal(replay, list, server, json.revs, now);
+          const receipts = Array.isArray(json.landed) ? new Set<string>(json.landed) : null;
+          const landed = receipts ? new Map(asked.map((x) => [x, receipts.has(x)])) : null;
+          const r = replayJournal(replay, list, server, json.revs, now, landed);
           list = r.list;
           for (const [id, s] of r.saves) {
             dirty.current.add(id);
@@ -408,7 +471,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try {
       const next = JSON.stringify(startups);
       if (localStorage.getItem(KEY) !== next) localStorage.setItem(KEY, next);
-      if (backendRef.current === "supabase") localStorage.setItem(REVS, JSON.stringify(Object.fromEntries(revs.current)));
     } catch {}
     persist();
   }, [startups, ready, persist]);
@@ -497,13 +559,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // only if nobody created the same one meanwhile (e.g. Claude adding the same company).
       const cond: Record<string, string> = !hasRevs.current ? {} : rev != null ? { "If-Match": `"${rev}"` } : { "If-None-Match": "*" };
       const body = JSON.stringify(s);
-      inflight.current.set(id, body);
+      const saveId = newSaveId();
+      inflight.current.set(id, { body, saveId, rev: rev ?? null });
       let res: Response;
       let json: { rev?: number; error?: string; conflict?: boolean; data?: unknown };
       try {
         res = await fetch(`/api/dossiers/${encodeURIComponent(id)}`, {
           method: "PUT",
-          headers: { "Content-Type": "application/json", ...cond },
+          headers: { "Content-Type": "application/json", "X-Save-Id": saveId, ...cond },
           body,
           cache: "no-store",
           keepalive: unloading.current && body.length < 60_000,
@@ -536,7 +599,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       bases.current.set(id, JSON.stringify(theirs));
       latest.current = latest.current.map((x) => (x.id === id ? merged : x));
       setStartups((all) => all.map((x) => (x.id === id ? merged : x)));
-      if (JSON.stringify(merged) === JSON.stringify(theirs)) return; // nothing of ours left to save
+      if (same(merged, theirs)) return; // nothing of ours left to save
       s = merged;
     }
     if (s) throw new Error("This company keeps changing elsewhere; your edit will be retried.");

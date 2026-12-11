@@ -31,7 +31,8 @@ export const actorOf = (s: Session): Pick<AuditEntry, "actor_type" | "actor_id" 
     : { actor_type: "team", actor_id: "", actor_name: "Team password" };
 
 export async function listEvents(opts: { limit?: number; before?: number; dossierId?: string; actorId?: string } = {}) {
-  const q = ["select=*", "order=id.desc", `limit=${Math.min(Math.max(opts.limit ?? 50, 1), 200)}`];
+  // Save receipts (lib/server/receipts.ts) share the table but are not activity.
+  const q = ["select=*", "action=neq.dossier.save_receipt", "order=id.desc", `limit=${Math.min(Math.max(opts.limit ?? 50, 1), 200)}`];
   if (opts.before) q.push(`id=lt.${Math.floor(opts.before)}`);
   if (opts.dossierId) q.push(`dossier_id=eq.${encodeURIComponent(opts.dossierId)}`);
   if (opts.actorId) q.push(`actor_id=eq.${encodeURIComponent(opts.actorId)}`);
