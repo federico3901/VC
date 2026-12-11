@@ -137,8 +137,11 @@ function liveTabs(): Set<string> {
   return new Set(Object.entries(readTabs()).filter(([k, v]) => k !== thisTab() && typeof v === "number" && now - v < ALIVE_MS).map(([k]) => k));
 }
 
-// The account last signed in here, to label work done while the cloud could not be reached.
-const YOU = `${KEY}.you`;
+// The account last signed in here, to label work done while the cloud could not be reached (cleared
+// at every sign-in and sign-out), and the server revisions last seen, so that what is deleted or
+// edited offline is applied later only to the copy that was seen.
+export const YOU = `${KEY}.you`;
+const REVS = `${KEY}.revs`;
 
 function readJournal(): PendingEntry[] {
   const out: PendingEntry[] = [];
@@ -182,12 +185,12 @@ function writeJournal(mine: PendingEntry[], others?: PendingEntry[]) {
 /**
  * Applies work left in the journal to the list just loaded from the server. Per company, entries are
  * taken in the order they were made, and the newest decides between saving and deleting.
- * - A save that was on its way when the page closed (`sent`) is skipped once the company changed
- *   since: it went through, or was overtaken by a newer edit.
- * - Otherwise the edit is merged into the server copy: it wins on fields both sides changed if
- *   nobody changed the company since, or if it is recent; else the server's values stay.
- * - A company that was deleted meanwhile is re-created only by recent work (or work on a company
- *   created here).
+ * - The edit is merged into the server copy: it wins on fields both sides changed if nobody changed
+ *   the company since, or if it is recent; else the server's values stay. A save that was on its way
+ *   when the page closed (`sent`) may have gone through: once the company changed since, the
+ *   server's values stay too (re-applying what went through changes nothing; what did not is added).
+ * - A company that was deleted meanwhile is re-created only by recent work; a company created here
+ *   always is (it may never have reached the server).
  * - A deletion is applied only if the company is still at the revision that was deleted.
  */
 export function replayJournal(entries: PendingEntry[], start: Startup[], server: Startup[], revMap: Record<string, number> | undefined, now: number) {
@@ -217,16 +220,14 @@ export function replayJournal(entries: PendingEntry[], start: Startup[], server:
       if (mine.sample) continue;
       const fresh = age(e) < FRESH_MS;
       const unchanged = srv != null && e.rev != null && srvRev === e.rev;
-      if (e.sent) {
-        const notLanded = srv ? e.sentRev != null && srvRev === e.sentRev : e.sentRev == null && fresh;
-        if (!notLanded) continue;
-      }
+      const mayHaveLanded = !!e.sent && srv != null && srvRev !== e.sentRev;
       if (!cur) {
         if (e.base && !fresh) continue; // deleted meanwhile, and this is old work
         cur = mine;
       } else {
         const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(id, mine.name));
-        cur = normalizeStartup(unchanged || fresh || !srv ? merge3(from, mine, cur) : merge3(from, cur, mine));
+        const mineWins = !mayHaveLanded && (unchanged || fresh || !srv);
+        cur = normalizeStartup(mineWins ? merge3(from, mine, cur) : merge3(from, cur, mine));
       }
       at = e.at;
       applied = true;
@@ -259,6 +260,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const dirty = useRef(new Set<string>()); // ids to upsert
   const deleted = useRef(new Set<string>()); // ids to delete
   const saving = useRef(new Set<string>()); // ids with a save or delete on its way (one at a time per id)
+  const inflight = useRef(new Map<string, string>()); // the body of the save on its way, per id
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saves = useRef(0); // counts saves, so a refresh can tell its snapshot predates one
   const unloading = useRef(false); // the page is going away: send what is left with keepalive
@@ -295,12 +297,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       who: who.current,
       at: editedAt.current.get(id) ?? now,
       id,
-      ...(saving.current.has(id) ? { sent: true, sentRev: revs.current.get(id) ?? null } : {}),
     });
     const entries: PendingEntry[] = [];
     for (const [id, base] of pending.current) {
       const data = latest.current.find((x) => x.id === id);
-      if (data) entries.push({ ...stamp(id), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
+      if (!data) continue;
+      // Marked as sent only if exactly this copy is on its way (not edits made after the send).
+      const sent = inflight.current.get(id) === JSON.stringify(data) ? { sent: true, sentRev: revs.current.get(id) ?? null } : {};
+      entries.push({ ...stamp(id), ...sent, kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
     }
     for (const id of pendingDel.current) entries.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null });
     writeJournal(entries, others);
@@ -388,6 +392,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         journaling.current = true;
         try {
           who.current = localStorage.getItem(YOU);
+          const cached = JSON.parse(localStorage.getItem(REVS) || "{}") as Record<string, unknown>;
+          for (const [id, rev] of Object.entries(cached)) if (typeof rev === "number") revs.current.set(id, rev);
         } catch {}
       }
       setStartups(local ?? sampleStartups());
@@ -402,6 +408,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try {
       const next = JSON.stringify(startups);
       if (localStorage.getItem(KEY) !== next) localStorage.setItem(KEY, next);
+      if (backendRef.current === "supabase") localStorage.setItem(REVS, JSON.stringify(Object.fromEntries(revs.current)));
     } catch {}
     persist();
   }, [startups, ready, persist]);
@@ -490,14 +497,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // only if nobody created the same one meanwhile (e.g. Claude adding the same company).
       const cond: Record<string, string> = !hasRevs.current ? {} : rev != null ? { "If-Match": `"${rev}"` } : { "If-None-Match": "*" };
       const body = JSON.stringify(s);
-      const res = await fetch(`/api/dossiers/${encodeURIComponent(id)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", ...cond },
-        body,
-        cache: "no-store",
-        keepalive: unloading.current && body.length < 60_000,
-      });
-      const json = await res.json().catch(() => ({}));
+      inflight.current.set(id, body);
+      let res: Response;
+      let json: { rev?: number; error?: string; conflict?: boolean; data?: unknown };
+      try {
+        res = await fetch(`/api/dossiers/${encodeURIComponent(id)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", ...cond },
+          body,
+          cache: "no-store",
+          keepalive: unloading.current && body.length < 60_000,
+        });
+        json = await res.json().catch(() => ({}));
+      } finally {
+        inflight.current.delete(id);
+      }
       if (res.status === 401 || res.status === 403) throw failure(res, json);
       if (res.ok) {
         bases.current.set(id, body);
@@ -517,7 +531,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // Created on both sides at once: what each side filled in is kept (this browser wins ties).
       const from = base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs;
       const merged = normalizeStartup(merge3(from, mine, theirs));
-      revs.current.set(id, json.rev);
+      if (typeof json.rev === "number") revs.current.set(id, json.rev);
+      else revs.current.delete(id);
       bases.current.set(id, JSON.stringify(theirs));
       latest.current = latest.current.map((x) => (x.id === id ? merged : x));
       setStartups((all) => all.map((x) => (x.id === id ? merged : x)));
@@ -631,7 +646,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (before?.sample) return;
         if (!pending.current.has(id)) {
           pending.current.set(id, before ?? null);
-          pendingRev.current.set(id, null);
+          pendingRev.current.set(id, before ? (revs.current.get(id) ?? null) : null);
         }
         pendingDel.current.delete(id);
       }
@@ -650,13 +665,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         pendingDel.current.add(id);
         delRev.current.set(id, revs.current.get(id) ?? null);
       } else if (degraded.current) {
-        // Offline the revision is unknown: the deletion is only applied if this tab saves it itself.
+        // Applied after the next successful load if the company is still at the revision last seen.
         const createdHere = pending.current.has(id) && pending.current.get(id) === null;
         pending.current.delete(id);
         pendingRev.current.delete(id);
         if (!createdHere) {
           pendingDel.current.add(id);
-          delRev.current.set(id, null);
+          delRev.current.set(id, revs.current.get(id) ?? null);
         }
       }
     },
@@ -733,7 +748,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       beat();
       // Back from the browser's page cache: another tab may have taken over this tab's unsaved work
       // meanwhile. Reload rather than save it a second time.
-      if (e.persisted && (pending.current.size || pendingDel.current.size)) window.location.reload();
+      if (e.persisted && (pending.current.size || pendingDel.current.size)) {
+        // The journal has this tab's work from when it was hidden (or the tab that took it over saved
+        // it): the reload must not write this copy back or send it.
+        journaling.current = false;
+        dirty.current.clear();
+        deleted.current.clear();
+        window.location.reload();
+      }
     };
     window.addEventListener("pagehide", onHide);
     window.addEventListener("pageshow", onShow);

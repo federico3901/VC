@@ -76,11 +76,22 @@ function Consent() {
         ) : (
           <>
             <h1 className="consent-title">
-              Connect <strong>{info.client.name}</strong>
-              {info.client.verifiedHost && <span className="muted"> ({info.client.verifiedHost})</span>}
+              Connect{" "}
+              <strong>
+                <bdi>{info.client.name}</bdi>
+              </strong>
             </h1>
+            <p className="muted" style={{ marginTop: -4 }}>
+              {info.client.verifiedHost ? (
+                <>
+                  Published by <span className="mono">{info.client.verifiedHost}</span>
+                </>
+              ) : (
+                "This app registered itself: check you started this from the app you meant to connect."
+              )}
+            </p>
             <p className="muted">
-              {info.client.name} will work on the deal dossiers as <strong>{info.user.name}</strong> (@{info.user.username}). After you choose, you go back to{" "}
+              <bdi>{info.client.name}</bdi> will work on the deal dossiers as <strong>{info.user.name}</strong> (@{info.user.username}). After you choose, you go back to{" "}
               <span className="mono">{info.client.redirectHost}</span>.
             </p>
             <fieldset className="consent-scopes">

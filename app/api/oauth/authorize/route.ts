@@ -89,6 +89,7 @@ export async function POST(req: Request) {
     redirect_uri: v.redirectUri,
     code_challenge: v.codeChallenge,
     resource: v.resource,
+    sv: String(s.user.session_version), // a sign-out everywhere after this makes the code useless
   });
   await logEvent({
     ...actorOf(s),

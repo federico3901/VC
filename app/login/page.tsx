@@ -4,6 +4,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { BrandMark } from "@/components/TopBar";
 import { safeNext } from "@/lib/me";
+import { YOU } from "@/lib/store";
 
 function Login() {
   const params = useSearchParams();
@@ -50,6 +51,9 @@ function Login() {
     }
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
+      try {
+        localStorage.removeItem(YOU); // someone else may have used this browser before
+      } catch {}
       // Only follow same-site paths. A temporary password has to be changed first.
       const safe = safeNext(params.get("next"));
       window.location.href = json.mustChangePassword ? `/settings?tab=profile&first=1&next=${encodeURIComponent(safe)}` : safe;

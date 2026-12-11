@@ -8,10 +8,10 @@
 // - lists of plain values (sectors, thesis lines) are merged as sets: what each side added or
 //   removed is applied;
 // - other lists of objects (products, team, DD items…) are merged position by position, plus what
-//   each side appended at the end, as long as every row clearly stays the same row: a row edited on
-//   both sides must keep its name (or holder, criterion, item…). If a side removed or reordered rows,
-//   or both changed a row into something else, the positions no longer line up and this browser's
-//   list is kept as a whole (an edit is lost rather than moved onto another row).
+//   each side appended at the end. A row edited on both sides is merged field by field only if it
+//   keeps its name (or holder, criterion, item…) on both; otherwise this browser's version of that
+//   row is kept. If a side removed or reordered rows, the positions no longer line up and this
+//   browser's list is kept as a whole (an edit is lost rather than moved onto another row).
 
 type Json = unknown;
 type Item = Record<string, Json>;
@@ -70,8 +70,7 @@ const sameRow = (b: Json, m: Json, t: Json) =>
 
 /**
  * Rows without an identity, when neither side removed any: merge row by row, then append both sides'
- * new rows. Null when the rows may have moved (a row equal to another position's original, or a row
- * both sides changed into rows with different names).
+ * new rows. Null when the rows may have moved (a row equal to another position's original).
  */
 function mergeByPosition(base: Json[], mine: Json[], theirs: Json[]): Json[] | null {
   const moved = (list: Json[]) => list.some((x, i) => i < base.length && !same(x, base[i]) && base.some((b, j) => j !== i && same(x, b)));
@@ -82,7 +81,7 @@ function mergeByPosition(base: Json[], mine: Json[], theirs: Json[]): Json[] | n
     if (same(m, b)) out.push(t);
     else if (same(t, b) || same(m, t)) out.push(m);
     else if (sameRow(b, m, t)) out.push(mergeValue(b, m, t));
-    else return null;
+    else out.push(m); // both changed it and it may not be the same row any more: keep this browser's
   }
   const mineNew = mine.slice(base.length);
   const theirsNew = theirs.slice(base.length).filter((t) => !mineNew.some((m) => same(m, t)));

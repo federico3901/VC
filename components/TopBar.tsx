@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { useMe } from "@/lib/me";
-import { useStore } from "@/lib/store";
+import { useStore, YOU } from "@/lib/store";
 
 export function BrandMark() {
   return (
@@ -73,6 +73,9 @@ export function TopBar() {
       : backend === "local" ? (syncError ? "Cloud unavailable — this browser only" : "Saved in this browser") : "";
 
   async function logout() {
+    try {
+      localStorage.removeItem(YOU);
+    } catch {}
     await fetch("/api/login", { method: "DELETE" });
     window.location.href = "/login";
   }

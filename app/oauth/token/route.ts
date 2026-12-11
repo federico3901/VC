@@ -64,6 +64,13 @@ export async function POST(req: Request) {
       if ((p.get("redirect_uri") ?? row.data.redirect_uri) !== row.data.redirect_uri) return fail("invalid_grant", "redirect_uri does not match.");
       if (!pkceMatches(p.get("code_verifier") ?? "", row.data.code_challenge)) return fail("invalid_grant", "PKCE verification failed.");
       if (!isOurResource(p.get("resource"), appOrigin(req))) return fail("invalid_target", "Unknown resource.");
+      if (row.data.sv) {
+        // Approved from a session that has since been signed out everywhere: refused.
+        const c = await getConnection(row.connection_id);
+        const approver = c ? await getUser(c.user_id, true) : null;
+        if (!approver || String(approver.session_version) !== row.data.sv)
+          return fail("invalid_grant", "The sign-in that approved this app has ended. Connect again.");
+      }
       connectionId = row.connection_id;
     } else if (grant === "refresh_token") {
       const row = await consumeRefresh(p.get("refresh_token") ?? "");

@@ -69,7 +69,9 @@ async function notAllowed(req: Request) {
   if (token) {
     try {
       ok = !!(await verifyAccessToken(token));
-    } catch {}
+    } catch (e) {
+      return NextResponse.json({ error: `Cannot check the token: ${(e as Error).message}` }, { status: 503, headers: CORS });
+    }
   }
   if (!ok) return unauthorized(req, !!token);
   return new NextResponse(null, { status: 405, headers: { ...CORS, Allow: "POST, OPTIONS" } });

@@ -14,10 +14,10 @@ export interface SchemaStatus {
   rev: boolean; // dossiers.rev column
   v2: boolean; // everything in schema.sql
   missing: string[];
-  /** The schema.sql version that was run (0: before versions were recorded). */
-  version: number;
-  /** v2, and the latest schema.sql was run (new safeguards such as the last-admin rule). */
-  upToDate: boolean;
+  /** The schema.sql version that was run (0: before versions were recorded; null: could not tell). */
+  version: number | null;
+  /** v2 and the latest schema.sql was run (new safeguards such as the last-admin rule); null: could not tell. */
+  upToDate: boolean | null;
   error?: string;
   /** HTTP status of that error: 400/401/403 = configuration (wrong URL or key), else the database is unreachable. */
   errorStatus?: number;
@@ -36,9 +36,27 @@ async function exists(path: string): Promise<boolean | PgError> {
   }
 }
 
+async function schemaVersion(): Promise<number | null> {
+  try {
+    const v = await (await pg("rpc/topline_schema_version")).json();
+    return typeof v === "number" ? v : 0;
+  } catch (e) {
+    return e instanceof PgError && (e.code === "PGRST202" || e.code === "42883") ? 0 : null;
+  }
+}
+
 export async function schemaStatus(force = false): Promise<SchemaStatus> {
   // Once complete it stays complete (tables are never dropped by the app); otherwise re-check often.
-  if (!force && cached && (cached.status.v2 || Date.now() - cached.at < 15_000)) return cached.status;
+  // While a newer schema.sql has not been run, only its version is re-read, once a minute.
+  if (!force && cached?.status.v2) {
+    if (cached.status.upToDate !== true && Date.now() - cached.at > 60_000) {
+      const version = await schemaVersion();
+      const status = { ...cached.status, version, upToDate: version == null ? null : version >= SCHEMA_VERSION };
+      cached = { at: Date.now(), status };
+    }
+    return cached.status;
+  }
+  if (!force && cached && Date.now() - cached.at < 15_000) return cached.status;
   if (!supabaseConfig()) {
     const status = { configured: false, dossiers: false, rev: false, v2: false, missing: ["dossiers", "dossiers.rev", ...V2_TABLES], version: 0, upToDate: false };
     cached = { at: Date.now(), status };
@@ -53,13 +71,7 @@ export async function schemaStatus(force = false): Promise<SchemaStatus> {
   const error = failure?.message;
   const names = ["dossiers", "dossiers.rev", ...V2_TABLES];
   const missing = names.filter((_, i) => checks[i] !== true);
-  let version = 0;
-  if (!missing.length) {
-    try {
-      const v = await (await pg("rpc/topline_schema_version")).json();
-      if (typeof v === "number") version = v;
-    } catch {}
-  }
+  const version = missing.length ? 0 : await schemaVersion();
   const status: SchemaStatus = {
     configured: true,
     dossiers: checks[0] === true,
@@ -67,7 +79,7 @@ export async function schemaStatus(force = false): Promise<SchemaStatus> {
     v2: missing.length === 0,
     missing,
     version,
-    upToDate: missing.length === 0 && version >= SCHEMA_VERSION,
+    upToDate: missing.length ? false : version == null ? null : version >= SCHEMA_VERSION,
     ...(failure ? { error, errorStatus: failure.status } : {}),
   };
   // An error (network, Supabase down) is not an answer: check again on the next request.

@@ -15,7 +15,7 @@ const TABS: { id: Tab; label: string; hint: string }[] = [
 
 interface Status {
   supabase: { configured: boolean; url?: string; ref?: string | null; dashboardUrl?: string | null; sqlEditorUrl?: string | null; tableUrl?: string | null };
-  schema: { configured: boolean; dossiers: boolean; rev: boolean; v2: boolean; missing: string[]; version?: number; upToDate?: boolean; error?: string };
+  schema: { configured: boolean; dossiers: boolean; rev: boolean; v2: boolean; missing: string[]; version?: number | null; upToDate?: boolean | null; error?: string };
   sql: string;
   app: { origin: string; mcpUrl: string };
 }

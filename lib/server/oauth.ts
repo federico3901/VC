@@ -87,13 +87,18 @@ export function redirectAllowed(registered: string[], requested: string): boolea
   });
 }
 
+/** An app's self-chosen name, as shown on the consent page: no control, invisible or direction characters. */
+export function cleanClientName(name: string): string {
+  return name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").replace(/\s+/g, " ").trim().slice(0, 100);
+}
+
 // ---- clients (dynamic client registration, RFC 7591) ----
 
 export async function registerClient(input: { name: string; redirectUris: string[]; confidential: boolean }) {
   const secret = input.confidential ? randomToken() : null;
   const row = {
     client_id: `tic_${randomToken(18)}`,
-    client_name: input.name.trim().slice(0, 100) || "AI app",
+    client_name: cleanClientName(input.name) || "AI app",
     redirect_uris: input.redirectUris,
     secret_hash: secret ? sha256(secret) : null,
   };
@@ -209,7 +214,7 @@ export function clientFromDocument(id: string, doc: unknown): AiClient {
   if (d.response_types !== undefined && !(Array.isArray(d.response_types) && d.response_types.includes("code")))
     throw new ClientDocError("The app does not use authorization codes.");
   const host = new URL(id).hostname;
-  const name = typeof d.client_name === "string" ? d.client_name.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 100) : "";
+  const name = typeof d.client_name === "string" ? cleanClientName(d.client_name) : "";
   return { client_id: id, client_name: name || host, redirect_uris: uris as string[], secret_hash: null, created_at: "" };
 }
 
@@ -313,7 +318,7 @@ async function storeToken(kind: TokenRow["kind"], connectionId: string, ttl: num
   return token;
 }
 
-export function issueCode(connectionId: string, data: { client_id: string; redirect_uri: string; code_challenge: string; resource: string }) {
+export function issueCode(connectionId: string, data: { client_id: string; redirect_uri: string; code_challenge: string; resource: string; sv: string }) {
   return storeToken("code", connectionId, CODE_TTL, data);
 }
 
