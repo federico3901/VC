@@ -146,10 +146,15 @@ With Supabase you can switch to **one account per person** (Settings → Team):
    team password stops working.
 3. Add members: each gets a temporary password to change at first sign-in. Admins can reset
    passwords, disable or remove accounts.
+4. Once everyone has an account, delete `APP_PASSWORD` in Vercel and redeploy (Settings → Team
+   reminds admins). Until then the old team password is refused, but a new server instance that
+   cannot reach Supabase at all could still accept it.
 
 Passwords are stored as scrypt hashes. Sessions last 30 days; changing your password signs you out
-on other devices. **Locked out?** In Supabase → Table Editor → `app_users`, set `disabled` to true on
-the admin rows (or delete them): the app goes back to the team password.
+on other devices. If someone's session ends while they have unsaved edits, the browser keeps them
+and saves them after they sign in again. **Locked out?** In Supabase → Table Editor → `app_users`,
+set `disabled` to true on the admin rows (or delete them): the app goes back to the team password
+(add `APP_PASSWORD` back in Vercel first if you removed it).
 
 Optional environment variables: `AUTH_SECRET` (signs sessions and encrypts saved secrets; defaults
 to the Supabase secret key) and `APP_URL` (the public address, e.g. `https://vc-five-puce.vercel.app`,

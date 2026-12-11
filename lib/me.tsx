@@ -24,27 +24,42 @@ export interface Me {
   isAdmin: boolean;
   user: PublicUser | null;
   accountsEnabled: boolean;
+  /** Admins only: APP_PASSWORD is still set in Vercel although personal accounts are on. */
+  teamPasswordSet?: boolean;
   schema: { configured: boolean; v2: boolean; missing: string[]; error: string | null };
 }
 
-const Ctx = createContext<{ me: Me | null; reload: () => Promise<void> }>({ me: null, reload: async () => {} });
+const Ctx = createContext<{ me: Me | null; error: string | null; reload: () => Promise<void> }>({ me: null, error: null, reload: async () => {} });
+
+/** Back to the sign-in page, then here again. */
+export function goToLogin() {
+  window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+}
 
 export function MeProvider({ children }: { children: ReactNode }) {
   const path = usePathname();
   const onLogin = path === "/login";
   const [me, setMe] = useState<Me | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
-    const res = await fetch("/api/me", { cache: "no-store" });
-    if (res.status === 401) {
-      window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+    let res: Response;
+    try {
+      res = await fetch("/api/me", { cache: "no-store" });
+    } catch {
+      setError("Cannot reach the app. Check your connection.");
       return;
     }
-    if (res.ok) setMe(await res.json());
+    if (res.status === 401) return goToLogin();
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setMe(json);
+      setError(null);
+    } else setError(json.error ?? `HTTP ${res.status}`);
   }, []);
 
   useEffect(() => {
-    if (!onLogin) reload().catch(() => {});
+    if (!onLogin) reload();
   }, [onLogin, reload]);
 
   // A temporary password has to be replaced before anything else.
@@ -57,7 +72,7 @@ export function MeProvider({ children }: { children: ReactNode }) {
     }
   }, [pending, path, onLogin, router]);
 
-  return <Ctx.Provider value={{ me, reload }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={{ me, error, reload }}>{children}</Ctx.Provider>;
 }
 
 export const useMe = () => useContext(Ctx);
@@ -70,7 +85,8 @@ export function safeNext(next: string | null | undefined): string {
   if (!next || !next.startsWith("/") || /[\u0000-\u001f\u007f\\]/.test(next)) return "/";
   try {
     const u = new URL(next, window.location.origin);
-    return u.origin === window.location.origin ? u.pathname + u.search + u.hash : "/";
+    // "/.//evil.com" resolves to the path "//evil.com", which a browser reads as another site.
+    return u.origin === window.location.origin && !u.pathname.startsWith("//") ? u.pathname + u.search + u.hash : "/";
   } catch {
     return "/";
   }
@@ -85,6 +101,10 @@ export async function send<T = Record<string, unknown>>(path: string, method: st
     cache: "no-store",
   });
   const json = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    goToLogin();
+    throw new Error("Signed out. Sign in again.");
+  }
   if (!res.ok) throw new Error(json.error ?? json.error_description ?? `HTTP ${res.status}`);
   return json as T;
 }

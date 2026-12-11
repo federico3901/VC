@@ -1,7 +1,7 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { BrandMark } from "@/components/TopBar";
 import { safeNext } from "@/lib/me";
 
@@ -12,13 +12,24 @@ function Login() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // "accounts" once personal accounts are set up; "shared" = the team password.
-  const [mode, setMode] = useState<"accounts" | "shared" | null>(null);
-  useEffect(() => {
+  // "unknown" = the database cannot be reached right now, so it is not clear which form applies.
+  const [mode, setMode] = useState<"accounts" | "shared" | "unknown" | null>(null);
+  const checkMode = useCallback(() => {
+    setMode(null);
+    setError(null);
     fetch("/api/login", { cache: "no-store" })
       .then((r) => r.json())
-      .then((j) => setMode(j.mode === "accounts" ? "accounts" : "shared"))
-      .catch(() => setMode("shared"));
+      .then((j) => {
+        if (j.mode === "accounts" || j.mode === "shared") return setMode(j.mode);
+        setMode("unknown");
+        setError(j.error ?? "Cannot reach the app right now.");
+      })
+      .catch(() => {
+        setMode("unknown");
+        setError("Cannot reach the app right now. Check your connection.");
+      });
   }, []);
+  useEffect(checkMode, [checkMode]);
   const accounts = mode === "accounts";
 
   async function submit(e: React.FormEvent) {
@@ -52,7 +63,7 @@ function Login() {
         <div>
           <h1 className="display" style={{ fontSize: 26 }}>Sign in</h1>
           <p className="muted" style={{ margin: "4px 0 0" }}>
-            {accounts ? "Sign in with your username and password." : "Enter the team password to continue."}
+            {mode === "unknown" ? "Sign-in is not available for a moment." : accounts ? "Sign in with your username and password." : "Enter the team password to continue."}
           </p>
         </div>
         {accounts && (
@@ -68,20 +79,28 @@ function Login() {
             onChange={(e) => setUsername(e.target.value)}
           />
         )}
-        <input
-          className="input"
-          type="password"
-          autoFocus={!accounts}
-          autoComplete="current-password"
-          placeholder="Password"
-          aria-label="Password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-        {error && <div style={{ color: "var(--crit)", fontSize: 13 }}>{error}</div>}
-        <button className="btn primary" type="submit" disabled={busy || !mode || !password || (accounts && !username)} style={{ justifyContent: "center" }}>
-          {busy ? "Checking…" : "Continue"}
-        </button>
+        {mode !== "unknown" && (
+          <input
+            className="input"
+            type="password"
+            autoFocus={!accounts}
+            autoComplete="current-password"
+            placeholder="Password"
+            aria-label="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        )}
+        {error && <div role="alert" style={{ color: "var(--crit)", fontSize: 13 }}>{error}</div>}
+        {mode === "unknown" ? (
+          <button className="btn primary" type="button" onClick={checkMode} style={{ justifyContent: "center" }}>
+            Try again
+          </button>
+        ) : (
+          <button className="btn primary" type="submit" disabled={busy || !mode || !password || (accounts && !username)} style={{ justifyContent: "center" }}>
+            {busy ? "Checking…" : "Continue"}
+          </button>
+        )}
       </form>
     </main>
   );

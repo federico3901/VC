@@ -57,11 +57,54 @@ function readLocal(): Startup[] | null {
   }
 }
 
+/** The session ended (401), or a temporary password must be changed first (403): saves cannot go through. */
+class SignedOut extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+function failure(res: Response, json: { error?: string; mustChangePassword?: boolean }) {
+  if (res.status === 401) return new SignedOut(401, "Signed out. Sign in again to save your changes.");
+  if (res.status === 403 && json.mustChangePassword) return new SignedOut(403, json.error ?? "Choose your own password first.");
+  return new Error(json.error ?? `HTTP ${res.status}`);
+}
+
 async function api(path: string, init?: RequestInit) {
   const res = await fetch(path, { ...init, headers: { "Content-Type": "application/json" }, cache: "no-store" });
   const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
+  if (!res.ok) throw failure(res, json);
   return json;
+}
+
+// Edits that could not be saved because the session ended. They are kept here, and merged back in
+// (and saved) after the next sign-in, instead of being replaced by the server copy.
+const UNSAVED = `${KEY}.unsaved`;
+interface Unsaved {
+  at: string;
+  items: { id: string; data: Startup; base: Startup | null }[];
+  deleted: string[];
+}
+
+function readUnsaved(): Unsaved | null {
+  try {
+    const raw = localStorage.getItem(UNSAVED);
+    const u = raw ? (JSON.parse(raw) as Unsaved) : null;
+    return u && Array.isArray(u.items) && Array.isArray(u.deleted) ? u : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeUnsaved(u: Unsaved | null) {
+  try {
+    if (u && (u.items.length || u.deleted.length)) localStorage.setItem(UNSAVED, JSON.stringify(u));
+    else localStorage.removeItem(UNSAVED);
+  } catch {}
+}
+
+function goToLogin() {
+  window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
@@ -78,6 +121,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saves = useRef(0); // counts saves, so a refresh can tell its snapshot predates one
   const saving = useRef(new Set<string>()); // companies whose save is on its way to the server
+  const restored = useRef<Set<string> | null>(null); // edits brought back from before a sign-out, not saved yet
+  const flushRef = useRef<() => Promise<void>>(async () => {});
   const remote = backend === "supabase";
   // Server revision of each dossier, and the server copy it belongs to (the base for merges).
   const revs = useRef(new Map<string, number>());
@@ -121,12 +166,43 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           try {
             localStorage.setItem(SYNCED, new Date().toISOString());
           } catch {}
-          setStartups([...server, ...onlyLocal]);
+          let list = [...server, ...onlyLocal];
+          // Edits left unsaved when the session ended: merge them into the current server copy and save.
+          const unsaved = readUnsaved();
+          if (unsaved) {
+            const ids = new Set<string>();
+            for (const u of unsaved.items) {
+              const mine = normalizeStartup(u.data);
+              const i = list.findIndex((x) => x.id === u.id);
+              if (i >= 0) {
+                const from = u.base ? normalizeStartup(u.base) : normalizeStartup(emptyStartup(u.id, mine.name));
+                list[i] = normalizeStartup(merge3(from, mine, list[i]));
+              } else list = [mine, ...list];
+              dirty.current.add(u.id);
+              ids.add(u.id);
+            }
+            for (const id of unsaved.deleted) {
+              if (!list.some((x) => x.id === id) || dirty.current.has(id)) continue;
+              list = list.filter((x) => x.id !== id);
+              deleted.current.add(id);
+              ids.add(id);
+            }
+            restored.current = ids;
+            if (!ids.size) writeUnsaved(null);
+          }
+          latest.current = list;
+          setStartups(list);
           setBackend("supabase");
           setReady(true);
+          if (dirty.current.size || deleted.current.size) timer.current = setTimeout(() => flushRef.current(), 700);
           return;
         }
       } catch (e) {
+        if (e instanceof SignedOut) {
+          if (e.status === 401) goToLogin();
+          setSyncError(e.message);
+          return;
+        }
         // Supabase configured but unreachable / table missing: keep working locally and say why.
         setSyncError((e as Error).message);
       }
@@ -212,6 +288,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         cache: "no-store",
       });
       const json = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403) throw failure(res, json);
       if (res.ok) {
         if (typeof json.rev === "number") {
           revs.current.set(id, json.rev);
@@ -241,6 +318,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (s) throw new Error("This company keeps changing elsewhere; your edit will be retried.");
   }, []);
 
+  // The session ended while edits were waiting: keep them for after the next sign-in.
+  const signedOut = useCallback((e: SignedOut) => {
+    const items = [...dirty.current].flatMap((id) => {
+      const data = latest.current.find((x) => x.id === id);
+      const base = bases.current.get(id);
+      return data ? [{ id, data, base: base ? (JSON.parse(base) as Startup) : null }] : [];
+    });
+    writeUnsaved({ at: new Date().toISOString(), items, deleted: [...deleted.current] });
+    if (e.status === 401) goToLogin();
+  }, []);
+
   const flush = useCallback(async () => {
     timer.current = null;
     const ups = [...dirty.current];
@@ -260,17 +348,29 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       setSync("idle");
       setSyncError(null);
+      const r = restored.current;
+      if (r) {
+        ups.forEach((id) => r.delete(id));
+        dels.forEach((id) => r.delete(id));
+        if (!r.size) {
+          restored.current = null;
+          writeUnsaved(null);
+        }
+      }
     } catch (e) {
       // Put them back so the next change (or focus) retries.
       ups.forEach((id) => dirty.current.add(id));
       dels.forEach((id) => deleted.current.add(id));
       setSync("error");
       setSyncError((e as Error).message);
+      if (e instanceof SignedOut) signedOut(e);
     } finally {
       ups.forEach((id) => saving.current.delete(id));
       saves.current++;
     }
-  }, [saveOne]);
+  }, [saveOne, signedOut]);
+
+  flushRef.current = flush;
 
   const schedule = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
@@ -311,7 +411,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // Edited or saved during the request: this copy may be older; the next refresh picks it up.
         if (dirty.current.size || saving.current.size || saves.current !== before) return;
         setStartups((json.dossiers as unknown[]).map(normalizeStartup));
-      } catch {
+      } catch (e) {
+        if (e instanceof SignedOut) signedOut(e);
       } finally {
         refreshing.current = false;
       }
@@ -325,7 +426,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [remote, flush, adopt]);
+  }, [remote, flush, adopt, signedOut]);
 
   // Save pending changes before the page goes away.
   useEffect(() => {

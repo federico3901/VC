@@ -132,12 +132,12 @@ export function TopBar() {
             <div className="sync-pop user-pop" role="menu">
               <div className="user-pop-head">
                 <strong>{me?.name ?? "…"}</strong>
-                <span className="muted">{me?.user ? `@${me.user.username} · ${me.user.role === "admin" ? "Admin" : "Member"}` : "Signed in with the team password"}</span>
+                <span className="muted">{!me ? "…" : me.user ? `@${me.user.username} · ${me.user.role === "admin" ? "Admin" : "Member"}` : "Signed in with the team password"}</span>
               </div>
-              <Link role="menuitem" href="/settings?tab=profile">Profile</Link>
-              <Link role="menuitem" href="/settings?tab=team">Team</Link>
-              <Link role="menuitem" href="/settings?tab=connections">Connections</Link>
-              <Link role="menuitem" href="/settings?tab=activity">Activity</Link>
+              <Link role="menuitem" href="/settings?tab=profile" onClick={() => setMenu(false)}>Profile</Link>
+              <Link role="menuitem" href="/settings?tab=team" onClick={() => setMenu(false)}>Team</Link>
+              <Link role="menuitem" href="/settings?tab=connections" onClick={() => setMenu(false)}>Connections</Link>
+              <Link role="menuitem" href="/settings?tab=activity" onClick={() => setMenu(false)}>Activity</Link>
               <button role="menuitem" onClick={logout}>Log out</button>
             </div>
           )}

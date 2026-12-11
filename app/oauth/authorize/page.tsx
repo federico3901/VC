@@ -38,8 +38,9 @@ function Consent() {
       const json = await res.json().catch(() => ({}));
       if (!res.ok) return setError(json.error ?? `HTTP ${res.status}`);
       setInfo(json);
-      // Start from the current permission, else from what the app asked for; read only by default.
-      setScope(json.existingScope ?? ((params.get("scope") ?? "").split(" ").includes("write") ? "write" : "read"));
+      // Start from the current permission, else read only. Apps usually ask for every scope they
+      // know, so what they asked for is not a choice the person made: they pick "Read and change".
+      setScope(json.existingScope ?? "read");
     })().catch((e) => setError((e as Error).message));
   }, [query]);
 

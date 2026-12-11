@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { appPassword } from "@/lib/auth";
 import { accountsEnabled, publicUser, updateUser } from "@/lib/server/accounts";
 import { actorOf, logEvent } from "@/lib/server/audit";
 import { schemaStatus } from "@/lib/server/schema";
@@ -11,13 +12,16 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const s = await requireSession({ allowPending: true });
   if (s instanceof NextResponse) return s;
-  const [schema, accounts] = await Promise.all([schemaStatus(), accountsEnabled()]);
+  // Someone signed in with a personal account proves accounts are on (and needs no extra lookup).
+  const [schema, accounts] = await Promise.all([schemaStatus(), s.kind === "user" || accountsEnabled().catch(() => false)]);
   return NextResponse.json({
     kind: s.kind,
     name: s.name,
     isAdmin: s.isAdmin,
     user: s.user ? publicUser(s.user) : null,
     accountsEnabled: accounts,
+    // Admins are asked to remove the old team password from Vercel once accounts are on.
+    ...(s.kind === "user" && s.isAdmin ? { teamPasswordSet: !!appPassword() } : {}),
     schema: { configured: schema.configured, v2: schema.v2, missing: schema.missing, error: schema.error ?? null },
   });
 }

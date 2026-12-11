@@ -4,7 +4,8 @@ import "server-only";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { appPassword, readSessionCookie, SESSION_COOKIE } from "@/lib/auth";
-import { accountsEnabled, getUser, type AppUser } from "./accounts";
+import { PgError } from "@/lib/supabase";
+import { accountsEnabled, getUser, noteAccountsInUse, type AppUser } from "./accounts";
 import { schemaStatus } from "./schema";
 
 export type Session =
@@ -22,7 +23,12 @@ export async function getSession(): Promise<Session | null> {
     return null;
   }
   if (s.kind === "shared") return (await accountsEnabled()) ? null : SHARED;
-  if (!(await schemaStatus()).v2) return null;
+  // A validly signed personal cookie means accounts are in use: never fall back to the team password.
+  noteAccountsInUse();
+  const st = await schemaStatus();
+  // A database error is not "signed out": answer 503 so the browser keeps its session and retries.
+  if (st.error) throw new PgError(st.error, 503);
+  if (!st.v2) return null;
   let user = await getUser(s.u);
   // The short cache may predate a password change made on another server instance: re-read
   // before turning someone away or sending them to change their password.

@@ -16,6 +16,7 @@ export async function POST(req: Request) {
   if (s instanceof NextResponse) return s;
   if (s.kind !== "shared") return NextResponse.json({ error: "Accounts are already set up." }, { status: 409 });
   const schema = await schemaStatus(true);
+  if (schema.error) return NextResponse.json({ error: `Cannot reach the database: ${schema.error}` }, { status: 503 });
   if (!schema.v2) return NextResponse.json({ error: "Run the setup SQL in Supabase first.", missing: schema.missing }, { status: 409 });
   if (await accountsEnabled()) return NextResponse.json({ error: "Accounts are already set up." }, { status: 409 });
 

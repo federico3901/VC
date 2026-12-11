@@ -65,21 +65,41 @@ export async function listUsers(): Promise<AppUser[]> {
   return res.json();
 }
 
+// Set once this server instance has seen accounts in use (an active admin, or a valid personal
+// sign-in). From then on a database error fails closed instead of letting the team password back in.
+let accountsSeen = false;
+export function noteAccountsInUse() {
+  accountsSeen = true;
+}
+
 /**
  * Accounts are "on" once at least one active admin exists. Until then (and again if every admin is
  * removed, as a recovery path) the shared team password is what signs people in.
+ *
+ * If the database cannot be checked: when this instance has seen accounts in use, fail closed
+ * (throws, callers answer 503) so the old team password does not come back during an outage.
+ * Otherwise keep the team password working, as before accounts existed: personal accounts cannot
+ * sign in without the database anyway, and Notion and local editing keep working. Settings asks
+ * admins to remove APP_PASSWORD from Vercel once accounts exist, which closes this for good.
  */
 export async function accountsEnabled(): Promise<boolean> {
   if (adminCache && Date.now() - adminCache.at < TTL) return adminCache.value;
   const schema = await schemaStatus();
-  // If the database cannot be checked, do not assume "no accounts": that would let the old team
-  // password back in during an outage. Fail closed (callers answer 503).
-  if (schema.error) throw new PgError(`Cannot check accounts: ${schema.error}`, 503);
+  if (schema.error) {
+    if (accountsSeen) throw new PgError(`Cannot check accounts: ${schema.error}`, 503);
+    return false; // not cached: checked again on the next request
+  }
   let value = false;
   if (schema.v2) {
-    const res = await pg("app_users?role=eq.admin&disabled=eq.false&select=id&limit=1");
-    value = ((await res.json()) as unknown[]).length > 0;
+    try {
+      const res = await pg("app_users?role=eq.admin&disabled=eq.false&select=id&limit=1");
+      value = ((await res.json()) as unknown[]).length > 0;
+    } catch (e) {
+      if (accountsSeen) throw e;
+      return false;
+    }
   }
+  if (value) accountsSeen = true;
   adminCache = { at: Date.now(), value };
   return value;
 }

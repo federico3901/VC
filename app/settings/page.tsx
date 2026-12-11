@@ -35,19 +35,41 @@ function Settings() {
   const params = useSearchParams();
   const router = useRouter();
   const tab = (TABS.some((t) => t.id === params.get("tab")) ? params.get("tab") : "profile") as Tab;
-  const { me, reload } = useMe();
+  const { me, error, reload } = useMe();
   const [status, setStatus] = useState<Status | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   const loadStatus = useCallback(async (recheck = false) => {
-    const res = await fetch(`/api/settings/status${recheck ? "?recheck=1" : ""}`, { cache: "no-store" });
-    if (res.ok) setStatus(await res.json());
+    try {
+      setStatus(await send<Status>(`/api/settings/status${recheck ? "?recheck=1" : ""}`, "GET"));
+      setStatusError(null);
+    } catch (e) {
+      setStatusError((e as Error).message);
+    }
   }, []);
   useEffect(() => {
-    loadStatus().catch(() => {});
+    loadStatus();
   }, [loadStatus]);
 
-  if (!me) return <main className="page" />;
-  const go = (t: Tab) => router.replace(`/settings?tab=${t}`, { scroll: false });
+  if (!me)
+    return (
+      <main className="page settings">
+        {error ? (
+          <div className="callout warn settings-banner" role="alert">
+            Settings cannot be loaded: {error}{" "}
+            <button className="btn small" style={{ marginLeft: 6 }} onClick={() => { reload(); loadStatus(); }}>Try again</button>
+          </div>
+        ) : (
+          <p className="muted">Loading…</p>
+        )}
+      </main>
+    );
+  // Switching tabs keeps the other parameters (a pending first sign-in and where to go after it).
+  const go = (t: Tab) => {
+    const q = new URLSearchParams(params.toString());
+    q.set("tab", t);
+    router.replace(`/settings?${q.toString()}`, { scroll: false });
+  };
 
   return (
     <main className="page settings">
@@ -69,7 +91,7 @@ function Settings() {
         </nav>
         <section className="settings-body">
           {tab === "profile" && <ProfileTab me={me} reload={reload} first={params.get("first") === "1"} next={params.get("next")} />}
-          {tab === "team" && <TeamTab me={me} status={status} reload={reload} recheck={() => loadStatus(true)} />}
+          {tab === "team" && <TeamTab me={me} status={status} statusError={statusError} reload={reload} recheck={() => loadStatus(true)} />}
           {tab === "connections" && <ConnectionsTab me={me} status={status} />}
           {tab === "activity" && <ActivityTab me={me} />}
         </section>
@@ -231,10 +253,16 @@ function ProfileTab({ me, reload, first, next }: { me: Me; reload: () => Promise
           onSubmit={(e) => {
             e.preventDefault();
             pass.run(async () => {
+              const wasTemporary = u.must_change_password;
               await send("/api/me/password", "POST", { current: pw.current, next: pw.next });
               setPw({ current: "", next: "", confirm: "" });
+              // After a temporary password, reload the app fully (the data could not load before)
+              // and continue where the person was going.
+              if (wasTemporary || (first && next)) {
+                window.location.href = safeNext(next ?? "/");
+                return;
+              }
               await reload();
-              if (first && next) window.location.href = safeNext(next);
               return "Password changed.";
             });
           }}
@@ -280,10 +308,18 @@ function ProfileTab({ me, reload, first, next }: { me: Me; reload: () => Promise
 
 // ---------------------------------------------------------------- team
 
-function TeamTab({ me, status, reload, recheck }: { me: Me; status: Status | null; reload: () => Promise<void>; recheck: () => Promise<void> }) {
-  if (!status) return <div className="panel muted">Loading…</div>;
-  if (me.kind === "shared") return <AccountsSetup status={status} recheck={recheck} reload={reload} />;
-  return <Members me={me} />;
+function TeamTab({ me, status, statusError, reload, recheck }: { me: Me; status: Status | null; statusError: string | null; reload: () => Promise<void>; recheck: () => Promise<void> }) {
+  if (me.kind === "user") return <Members me={me} />;
+  if (!status)
+    return statusError ? (
+      <div className="panel">
+        <div className="settings-msg err" role="alert">{statusError}</div>
+        <button className="btn small" style={{ marginTop: 10 }} onClick={() => recheck()}>Try again</button>
+      </div>
+    ) : (
+      <div className="panel muted">Loading…</div>
+    );
+  return <AccountsSetup status={status} recheck={recheck} reload={reload} />;
 }
 
 function AccountsSetup({ status, recheck, reload }: { status: Status; recheck: () => Promise<void>; reload: () => Promise<void> }) {
@@ -395,11 +431,15 @@ function Members({ me }: { me: Me }) {
   const [users, setUsers] = useState<PublicUser[] | null>(null);
   const [form, setForm] = useState({ displayName: "", username: "", email: "", role: "member" });
   const [temp, setTemp] = useState<{ username: string; password: string } | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const add = useAction();
   const act = useAction();
-  const load = useCallback(async () => setUsers((await send<{ users: PublicUser[] }>("/api/users", "GET")).users), []);
+  const load = useCallback(async () => {
+    setUsers((await send<{ users: PublicUser[] }>("/api/users", "GET")).users);
+    setLoadErr(null);
+  }, []);
   useEffect(() => {
-    load().catch(() => {});
+    load().catch((e) => setLoadErr((e as Error).message));
   }, [load]);
 
   const patch = (u: PublicUser, body: Record<string, unknown>, done: string) =>
@@ -412,6 +452,12 @@ function Members({ me }: { me: Me }) {
 
   return (
     <div className="stack-v" style={{ gap: 16 }}>
+      {me.isAdmin && me.teamPasswordSet && (
+        <div className="callout">
+          <strong>The old team password no longer signs anyone in.</strong> To retire it completely, delete <code>APP_PASSWORD</code> in Vercel
+          (Project → Settings → Environment Variables) and redeploy. Saved data is not affected.
+        </div>
+      )}
       <Card title="Team" sub={me.isAdmin ? "Everyone who can sign in. Admins manage the team and the app's connections." : "Everyone who can sign in. Ask an admin to make changes."}>
         {temp && (
           <div className="callout settings-temp">
@@ -424,6 +470,8 @@ function Members({ me }: { me: Me }) {
             <p className="muted" style={{ margin: "6px 0 0" }}>Shown only once. Send it to them privately: they choose their own password at first sign-in.</p>
           </div>
         )}
+        {loadErr && <div className="settings-msg err" role="alert">{loadErr}</div>}
+        {!users && !loadErr && <p className="muted">Loading…</p>}
         <div className="table-wrap">
           <table className="data settings-table">
             <thead>
@@ -460,8 +508,18 @@ function Members({ me }: { me: Me }) {
                       <td className="r">
                         {!self && (
                           <div className="row settings-actions">
-                            <button className="btn small" disabled={act.busy} onClick={() => patch(u, { resetPassword: true }, `New temporary password for @${u.username}.`)}>Reset password</button>
-                            <button className="btn small" disabled={act.busy} onClick={() => patch(u, { disabled: !u.disabled }, `@${u.username} ${u.disabled ? "enabled" : "disabled"}.`)}>
+                            <button className="btn small" disabled={act.busy}
+                              onClick={() => {
+                                if (!confirm(`Reset @${u.username}'s password? They are signed out everywhere and their AI connections are disconnected. You get a temporary password to send them.`)) return;
+                                patch(u, { resetPassword: true }, `New temporary password for @${u.username}.`);
+                              }}>
+                              Reset password
+                            </button>
+                            <button className="btn small" disabled={act.busy}
+                              onClick={() => {
+                                if (!u.disabled && !confirm(`Disable @${u.username}? They are signed out at once and their AI connections are disconnected (enabling them again does not restore those).`)) return;
+                                patch(u, { disabled: !u.disabled }, `@${u.username} ${u.disabled ? "enabled" : "disabled"}.`);
+                              }}>
                               {u.disabled ? "Enable" : "Disable"}
                             </button>
                             <button className="btn small danger" disabled={act.busy}
@@ -567,10 +625,14 @@ function NotionCard({ me }: { me: Me }) {
   const [st, setSt] = useState<NotionStatus | null>(null);
   const [edit, setEdit] = useState(false);
   const [form, setForm] = useState({ token: "", database: "" });
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const act = useAction();
-  const load = useCallback(async () => setSt(await send<NotionStatus>("/api/settings/notion", "GET")), []);
+  const load = useCallback(async () => {
+    setSt(await send<NotionStatus>("/api/settings/notion", "GET"));
+    setLoadErr(null);
+  }, []);
   useEffect(() => {
-    load().catch(() => {});
+    load().catch((e) => setLoadErr((e as Error).message));
   }, [load]);
 
   const source =
@@ -582,7 +644,7 @@ function NotionCard({ me }: { me: Me }) {
       right={st && <span className={`tag ${st.check?.ok ? "ok-tag" : ""}`}>{st.check?.ok ? "Connected" : st.source === "none" ? "Not connected" : "Problem"}</span>}
     >
       {!st ? (
-        <p className="muted">Loading…</p>
+        loadErr ? <div className="settings-msg err" role="alert">{loadErr}</div> : <p className="muted">Loading…</p>
       ) : (
         <div className="stack-v" style={{ gap: 10 }}>
           {st.db && (
@@ -605,10 +667,10 @@ function NotionCard({ me }: { me: Me }) {
               <button className="btn" onClick={() => { setEdit(true); setForm({ token: "", database: st.db ? `https://www.notion.so/${st.db}` : "" }); }} disabled={!st.canSave}>
                 {st.source === "none" ? "Connect Notion" : "Change database or token"}
               </button>
-              {st.source === "app" && (
+              {st.saved && (
                 <button className="btn ghost" disabled={act.busy}
                   onClick={() => {
-                    if (!confirm(st.env ? "Go back to the database set on Vercel?" : "Disconnect Notion? Imports stop until a new connection is set.")) return;
+                    if (!confirm(st.env ? "Remove the connection saved here and go back to the database set on Vercel?" : "Disconnect Notion? Imports stop until a new connection is set.")) return;
                     act.run(async () => {
                       await send("/api/settings/notion", "DELETE");
                       await load();
@@ -644,11 +706,11 @@ function NotionCard({ me }: { me: Me }) {
                   <>
                     From <a href="https://www.notion.so/profile/integrations" target="_blank" rel="noreferrer">notion.so/profile/integrations</a> (starts with ntn_).
                     The database must be shared with that integration (••• → Connections).
-                    {(st.saved || st.env) && " Leave empty to keep the current token."}
+                    {(st.saved?.readable || st.env) && " Leave empty to keep the current token."}
                   </>
                 }
               >
-                <input className="input" type="password" autoComplete="off" value={form.token} placeholder={st.saved ? `Saved token …${st.saved.tokenHint}` : st.env ? `Vercel token …${st.env.tokenHint}` : "ntn_…"} onChange={(e) => setForm({ ...form, token: e.target.value })} />
+                <input className="input" type="password" autoComplete="off" value={form.token} placeholder={st.saved?.readable ? `Saved token …${st.saved.tokenHint}` : st.env ? `Vercel token …${st.env.tokenHint}` : "ntn_…"} onChange={(e) => setForm({ ...form, token: e.target.value })} />
               </Field>
               <div className="row" style={{ gap: 8 }}>
                 <button className="btn primary" disabled={act.busy || !form.database}>{act.busy ? "Checking…" : "Test and save"}</button>
@@ -670,13 +732,18 @@ function NotionCard({ me }: { me: Me }) {
 
 function AiCard({ me, status }: { me: Me; status: Status | null }) {
   const [list, setList] = useState<Connection[] | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const act = useAction();
-  const ready = me.kind === "user" && !!status?.schema.v2;
-  const load = useCallback(async () => setList((await send<{ connections: Connection[] }>("/api/connections", "GET")).connections), []);
+  // Signed in with a personal account means the tables exist, even if the status call failed.
+  const ready = me.kind === "user";
+  const load = useCallback(async () => {
+    setList((await send<{ connections: Connection[] }>("/api/connections", "GET")).connections);
+    setLoadErr(null);
+  }, []);
   useEffect(() => {
-    if (ready) load().catch(() => {});
+    if (ready) load().catch((e) => setLoadErr((e as Error).message));
   }, [ready, load]);
-  const url = status?.app.mcpUrl ?? "";
+  const url = status?.app.mcpUrl ?? (typeof window !== "undefined" ? `${window.location.origin}/api/mcp` : "");
 
   return (
     <Card title="Claude and other AI" sub="Let Claude read and update the dossiers for you. Each person connects with their own account, and chooses what Claude may do.">
@@ -711,7 +778,7 @@ function AiCard({ me, status }: { me: Me; status: Status | null }) {
           <div>
             <div className="settings-label" style={{ marginBottom: 6 }}>{me.isAdmin ? "Active connections (whole team)" : "Your connections"}</div>
             {!list ? (
-              <p className="muted">Loading…</p>
+              loadErr ? <div className="settings-msg err" role="alert">{loadErr}</div> : <p className="muted">Loading…</p>
             ) : !list.length ? (
               <p className="muted">None yet.</p>
             ) : (
@@ -824,21 +891,23 @@ interface Event {
 function ActivityTab({ me }: { me: Me }) {
   const [events, setEvents] = useState<Event[] | null>(null);
   const [more, setMore] = useState(true);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(async (before?: number) => {
     const r = await send<{ events: Event[] }>(`/api/activity${before ? `?before=${before}` : ""}`, "GET");
     setEvents((prev) => (before ? [...(prev ?? []), ...r.events] : r.events));
     setMore(r.events.length === 50);
+    setLoadErr(null);
   }, []);
   useEffect(() => {
-    load().catch(() => setEvents([]));
-  }, [load]);
+    if (me.kind === "user") load().catch((e) => setLoadErr((e as Error).message));
+  }, [load, me.kind]);
 
   return (
     <Card title="Activity" sub="Changes made by AI connections, and changes to accounts and connections. Edits made directly in the app are not listed here.">
       {me.kind !== "user" ? (
         <p className="muted">Available once personal accounts are set up.</p>
       ) : !events ? (
-        <p className="muted">Loading…</p>
+        loadErr ? <div className="settings-msg err" role="alert">{loadErr}</div> : <p className="muted">Loading…</p>
       ) : !events.length ? (
         <p className="muted">Nothing yet.</p>
       ) : (
@@ -875,7 +944,8 @@ function ActivityTab({ me }: { me: Me }) {
       )}
       {events && more && events.length > 0 && (
         <div style={{ marginTop: 10 }}>
-          <button className="btn" onClick={() => load(events[events.length - 1].id)}>Load more</button>
+          <button className="btn" onClick={() => load(events[events.length - 1].id).catch((e) => setLoadErr((e as Error).message))}>Load more</button>
+          {loadErr && <div className="settings-msg err" role="alert" style={{ marginTop: 8 }}>{loadErr}</div>}
         </div>
       )}
     </Card>

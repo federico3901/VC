@@ -51,7 +51,13 @@ export async function GET() {
 
 async function resolveInput(body: { token?: unknown; database?: unknown }) {
   const saved = await getNotionSetting();
-  const token = typeof body.token === "string" && body.token.trim() ? body.token.trim() : saved ? notionTokenOf(saved) : envNotionConfig()?.token;
+  // An empty field keeps the token in use: the one saved here if it can still be read, else Vercel's.
+  let envToken: string | undefined;
+  try {
+    envToken = envNotionConfig()?.token;
+  } catch {}
+  const typed = typeof body.token === "string" && body.token.trim() ? body.token.trim() : null;
+  const token = typed ?? ((saved && notionTokenOf(saved)) || envToken);
   const db = parseDatabaseId(typeof body.database === "string" ? body.database : undefined) ?? saved?.db ?? null;
   return { token: token ?? null, db };
 }

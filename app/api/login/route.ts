@@ -11,10 +11,11 @@ const slow = () => new Promise((r) => setTimeout(r, 600)); // slows down guessin
 
 // GET: which sign-in form to show. "accounts" = username + password, "shared" = team password.
 export async function GET() {
+  // "unknown" when the database cannot be checked (and accounts may exist): the page offers a retry.
   try {
     return NextResponse.json({ mode: (await accountsEnabled()) ? "accounts" : "shared" });
-  } catch {
-    return NextResponse.json({ mode: "shared" });
+  } catch (e) {
+    return NextResponse.json({ mode: "unknown", error: `Cannot reach the database right now: ${(e as Error).message}` }, { status: 503 });
   }
 }
 
