@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getUser } from "@/lib/server/accounts";
 import { pkceMatches, sha256 } from "@/lib/server/crypto";
-import { consumeCode, consumeRefresh, getClient, getConnection, issueTokens, type AiClient } from "@/lib/server/oauth";
+import { consumeCode, consumeRefresh, getConnection, getTokenClient, issueTokens, type AiClient } from "@/lib/server/oauth";
 import { preflight } from "@/lib/server/oauth-metadata";
 import { appOrigin, CORS, isOurResource, rateLimited } from "@/lib/server/origin";
 import { safeEqual } from "@/lib/auth";
@@ -41,7 +41,7 @@ async function authenticate(req: Request, p: URLSearchParams): Promise<AiClient 
       return fail("invalid_client", "Malformed Basic credentials", 401);
     }
   }
-  const client = await getClient(id);
+  const client = await getTokenClient(id);
   if (!client) return fail("invalid_client", "Unknown client", 401);
   if (client.secret_hash && !(secret && safeEqual(sha256(secret), client.secret_hash)))
     return fail("invalid_client", "Wrong client secret", 401);

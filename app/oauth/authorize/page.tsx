@@ -6,7 +6,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 
 interface Info {
-  client: { name: string; redirectHost: string };
+  client: { name: string; redirectHost: string; verifiedHost?: string | null };
   user: { name: string; username: string };
   app: string;
   existingScope: "read" | "write" | null;
@@ -77,6 +77,7 @@ function Consent() {
           <>
             <h1 className="consent-title">
               Connect <strong>{info.client.name}</strong>
+              {info.client.verifiedHost && <span className="muted"> ({info.client.verifiedHost})</span>}
             </h1>
             <p className="muted">
               {info.client.name} will work on the deal dossiers as <strong>{info.user.name}</strong> (@{info.user.username}). After you choose, you go back to{" "}

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { SCHEMA_SQL } from "@/lib/schema-sql";
-import { appOrigin, mcpResource } from "@/lib/server/origin";
+import { mcpResource, publicOrigin } from "@/lib/server/origin";
 import { schemaStatus } from "@/lib/server/schema";
 import { requireSession } from "@/lib/server/session";
 import { supabaseInfo } from "@/lib/supabase";
@@ -13,7 +13,7 @@ export async function GET(req: Request) {
   const s = await requireSession({ allowPending: true });
   if (s instanceof NextResponse) return s;
   const schema = await schemaStatus(new URL(req.url).searchParams.has("recheck"));
-  const origin = appOrigin(req);
+  const origin = publicOrigin(req);
   return NextResponse.json({
     supabase: supabaseInfo(),
     schema,

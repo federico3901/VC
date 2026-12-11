@@ -12,6 +12,16 @@ export function appOrigin(req: Request): string {
 
 export const mcpResource = (origin: string) => `${origin}/api/mcp`;
 
+/**
+ * The address to give people and AI apps: APP_URL, else the production domain on Vercel. Links of a
+ * single deployment (vc-abc123-team.vercel.app) change on every deploy and sit behind Vercel's login.
+ */
+export function publicOrigin(req: Request): string {
+  if (process.env.APP_URL?.trim()) return appOrigin(req);
+  const prod = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  return prod && /^[a-z0-9.-]+(:\d+)?$/i.test(prod) ? `https://${prod}` : appOrigin(req);
+}
+
 /** Accepts the MCP URL as people paste it (with or without a trailing slash). */
 export function isOurResource(resource: string | null | undefined, origin: string): boolean {
   if (!resource) return true;

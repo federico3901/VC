@@ -760,6 +760,12 @@ function AiCard({ me, status }: { me: Me; status: Status | null }) {
               <Copy text={url} />
             </span>
           </div>
+          {status && typeof window !== "undefined" && !url.startsWith(`${window.location.origin}/`) && (
+            <p className="muted" style={{ margin: 0 }}>
+              You opened the app from another address ({window.location.host}). Use the connector URL above: links of a single deployment change at every update
+              and Claude cannot reach them.
+            </p>
+          )}
           <details className="settings-howto" open={!list?.length}>
             <summary>How to connect Claude (web, desktop and mobile)</summary>
             <ol className="settings-steps">
@@ -767,7 +773,10 @@ function AiCard({ me, status }: { me: Me; status: Status | null }) {
                 In Claude open <strong>Settings → Connectors</strong> and click <strong>Add custom connector</strong>. On a Team or Enterprise plan an
                 Owner adds it once for everyone in <strong>Organization settings → Connectors</strong>, then each person clicks <strong>Connect</strong>.
               </li>
-              <li>Name it <em>Topline Intake</em> and paste the connector URL above. Leave the advanced settings empty.</li>
+              <li>
+                Name it <em>Topline Intake</em> and paste the connector URL above. Sign-in method <strong>OAuth</strong>; the OAuth client can stay as Claude proposes
+                (Claude&apos;s own client or dynamic registration both work). No extra headers.
+              </li>
               <li>Click <strong>Connect</strong>: this app opens, you sign in and choose <em>Read only</em> or <em>Read and change</em>.</li>
               <li>In a chat, turn the connector on from the <strong>+</strong> menu and ask, e.g. “Compare our Cybersecurity companies on NRR”.</li>
             </ol>

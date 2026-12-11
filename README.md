@@ -167,8 +167,11 @@ Claude (web, desktop and mobile) can read and update the dossiers as the person 
 
 1. Personal accounts must be set up (above).
 2. In Claude: **Settings → Connectors → Add custom connector**, name *Topline Intake*, URL
-   `https://<your-app>/api/mcp`. On Team/Enterprise plans an Owner adds it once in Organization
-   settings → Connectors; then each person clicks **Connect**.
+   `https://<your-app>/api/mcp` — the production address (Settings → Connections shows it), never the
+   link of a single deployment (`vc-abc123-….vercel.app`), which Vercel keeps behind its own login.
+   Sign-in method **OAuth**; the OAuth client can stay *Claude's OAuth client (CIMD)* or be dynamic
+   registration, both work; no extra headers. On Team/Enterprise plans an Owner adds it once in
+   Organization settings → Connectors; then each person clicks **Connect**.
 3. Claude opens the app: sign in and choose **Read only** or **Read and change**. Change or revoke it
    anytime in Settings → Connections.
 

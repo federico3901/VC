@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { actorOf, logEvent } from "@/lib/server/audit";
 import { readJson } from "@/lib/server/http";
-import { getClient, issueCode, listConnections, upsertConnection, type AiClient, type Scope } from "@/lib/server/oauth";
+import { getClient, isClientDocError, isMetadataClientId, issueCode, listConnections, redirectAllowed, upsertConnection, type AiClient, type Scope } from "@/lib/server/oauth";
 import { appOrigin, isOurResource, mcpResource } from "@/lib/server/origin";
 import { schemaStatus } from "@/lib/server/schema";
 import { requireSession, sameOrigin } from "@/lib/server/session";
@@ -18,11 +18,17 @@ interface Valid {
 
 /** Checks an authorization request (the query string Claude opened /oauth/authorize with). */
 async function validate(p: URLSearchParams, origin: string): Promise<Valid | { error: string }> {
-  const client = await getClient(p.get("client_id") ?? "");
+  let client: AiClient | null;
+  try {
+    client = await getClient(p.get("client_id") ?? "");
+  } catch (e) {
+    if (isClientDocError(e)) return { error: `This app cannot be verified: ${e.message}` };
+    throw e;
+  }
   if (!client) return { error: "This app is not registered. Remove the connector in Claude and add it again." };
   const requested = p.get("redirect_uri");
   const redirectUri = requested ?? (client.redirect_uris.length === 1 ? client.redirect_uris[0] : "");
-  if (!redirectUri || !client.redirect_uris.includes(redirectUri)) return { error: "The return address does not match the one this app registered." };
+  if (!redirectUri || !redirectAllowed(client.redirect_uris, redirectUri)) return { error: "The return address does not match the one this app registered." };
   if (p.get("response_type") !== "code") return { error: "Unsupported response_type (only \"code\")." };
   const codeChallenge = p.get("code_challenge") ?? "";
   if (!/^[A-Za-z0-9_-]{43}$/.test(codeChallenge) || p.get("code_challenge_method") !== "S256")
@@ -48,7 +54,12 @@ export async function GET(req: Request) {
   if ("error" in v) return NextResponse.json({ error: v.error }, { status: 400 });
   const existing = (await listConnections(s.user.id)).find((c) => c.client_id === v.client.client_id);
   return NextResponse.json({
-    client: { name: v.client.client_name, redirectHost: new URL(v.redirectUri).host },
+    client: {
+      name: v.client.client_name,
+      redirectHost: new URL(v.redirectUri).host,
+      // Apps identified by a web address: the name comes from that site, shown so it can be checked.
+      verifiedHost: isMetadataClientId(v.client.client_id) ? new URL(v.client.client_id).hostname : null,
+    },
     user: { name: s.name, username: s.user.username },
     app: origin,
     existingScope: existing?.scope ?? null,

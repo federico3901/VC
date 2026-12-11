@@ -60,8 +60,20 @@ export async function POST(req: Request) {
   }
 }
 
-// No server-initiated streams or sessions in stateless mode.
-const notAllowed = () => new NextResponse(null, { status: 405, headers: { ...CORS, Allow: "POST, OPTIONS" } });
+// No server-initiated streams or sessions in stateless mode. Without a token the answer is still
+// "sign in" (401 + where to sign in), so an AI app probing the URL with GET finds the OAuth setup.
+async function notAllowed(req: Request) {
+  const header = req.headers.get("authorization") ?? "";
+  const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
+  let ok = false;
+  if (token) {
+    try {
+      ok = !!(await verifyAccessToken(token));
+    } catch {}
+  }
+  if (!ok) return unauthorized(req, !!token);
+  return new NextResponse(null, { status: 405, headers: { ...CORS, Allow: "POST, OPTIONS" } });
+}
 export const GET = notAllowed;
 export const DELETE = notAllowed;
 export const OPTIONS = () => new NextResponse(null, { status: 204, headers: CORS });
