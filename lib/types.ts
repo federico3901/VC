@@ -209,6 +209,8 @@ export interface Startup {
   competitorKpis: CompetitorKpi[];
   /** Key metrics shown for this company; empty = the sector template is used until edited. */
   keyMetrics: KeyMetric[];
+  /** Set once someone edits the list; until then an empty list means "show the sector template". */
+  keyMetricsEdited?: boolean;
   selfMetrics: Record<string, number | null>; // the company's own KPI values (override `from`)
   thesis: {
     strengths: string[];

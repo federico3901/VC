@@ -49,42 +49,74 @@ export const ALL_SECTORS = [
 /** Used when a company has no sector, or a sector without a template. */
 export const DEFAULT_KEYS = ["arr", "growth_mom", "customers", "gross_margin", "burn", "runway"];
 
-const LIBRARY = new Map<string, MetricDef>([...CORE_METRICS, ...SECTOR_METRICS].map((m) => [m.key, m]));
+// Core definitions always win: a sector entry reusing a core key must never detach it from its
+// dossier field. Library keys are stable IDs (stored in saved dossiers) and must never be renamed.
+const CORE = new Map(CORE_METRICS.map((m) => [m.key, m]));
+const LIBRARY = new Map<string, MetricDef>(CORE);
+for (const m of SECTOR_METRICS) {
+  const core = CORE.get(m.key);
+  LIBRARY.set(m.key, core ? { ...m, ...core, whyItMatters: core.whyItMatters ?? m.whyItMatters, benchmark: core.benchmark ?? m.benchmark } : m);
+}
+if (process.env.NODE_ENV !== "production") {
+  for (const m of SECTOR_METRICS)
+    if (CORE.has(m.key) || m.key.startsWith("custom:")) console.error(`metric-library: key ${m.key} collides with a core/custom key`);
+  for (const [sec, ks] of Object.entries(SECTOR_KEYS))
+    for (const k of ks) if (!LIBRARY.has(k)) console.error(`metric-library: ${sec} lists unknown key ${k}`);
+}
 
 export const libraryMetrics = (): MetricDef[] => [...LIBRARY.values()];
 export const isCore = (key: string) => !!LIBRARY.get(key)?.path;
 
 export function customKey(label: string) {
-  const slug = label.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
-  return `custom:${slug || "metric"}`;
+  const base = label.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+  const slug = base.replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+  if (slug) return `custom:${slug}`;
+  // Labels without Latin letters or digits (e.g. "€/€") still get a distinct, stable key.
+  let h = 0;
+  for (const c of label.trim()) h = (h * 31 + c.codePointAt(0)!) >>> 0;
+  return `custom:m${h.toString(36)}`;
 }
 
 /** Definition of a metric; custom ones are described by the first company entry that carries them. */
 export function metricDef(key: string, from: Startup | Startup[] = []): MetricDef {
   const lib = LIBRARY.get(key);
   if (lib) return lib;
-  for (const s of Array.isArray(from) ? from : [from]) {
-    const m = s.keyMetrics.find((x) => x.key === key && x.label);
-    if (m) return { key, label: m.label!, unit: m.unit ?? "#", higherIsBetter: m.higherIsBetter ?? null, definition: m.note || "Custom metric", custom: true };
+  const entries = (Array.isArray(from) ? from : [from])
+    .map((s) => s.keyMetrics.find((x) => x.key === key && x.label))
+    .filter((m): m is NonNullable<typeof m> => !!m);
+  if (entries.length) {
+    const m = entries[0];
+    const def: MetricDef = { key, label: m.label!, unit: m.unit ?? "#", higherIsBetter: m.higherIsBetter ?? null, definition: m.note || "Custom metric", custom: true };
+    const conflict = entries.some((e) => (e.unit ?? "#") !== def.unit || (e.higherIsBetter ?? null) !== def.higherIsBetter);
+    return conflict
+      ? { ...def, unit: "#", higherIsBetter: null, definition: "Companies define this custom metric differently (unit or direction), so values are shown unformatted and no best value is marked." }
+      : def;
   }
   return { key, label: key.replace(/^custom:/, "").replace(/-/g, " "), unit: "#", higherIsBetter: null, definition: "Custom metric", custom: true };
 }
 
-/** The metrics suggested for a set of sectors: each sector's list in order, without repeats. */
-export function templateKeys(sectors: string[], max = 12): string[] {
+const normSector = (x: string) => x.toLowerCase().replace(/[\s_\-/]+/g, "");
+/** Sectors are free-text tags: "saas" or "Fintech AI" map onto the library's spelling. */
+export const canonicalSector = (x: string) => ALL_SECTORS.find((c) => normSector(c) === normSector(x)) ?? x.trim();
+export const hasSector = (s: Startup, sector: string) => s.sectors.some((x) => canonicalSector(x) === sector);
+
+/** The metrics suggested for a set of sectors: their lists merged by rank, so every sector is represented. */
+export function templateKeys(sectors: string[], max = sectors.length > 1 ? 14 : 12): string[] {
+  const lists = sectors.map((sec) => (SECTOR_KEYS[canonicalSector(sec)] ?? []).filter((k) => LIBRARY.has(k)));
   const keys: string[] = [];
-  for (const sec of sectors) for (const k of SECTOR_KEYS[sec] ?? []) if (!keys.includes(k)) keys.push(k);
+  const longest = Math.max(0, ...lists.map((l) => l.length));
+  for (let i = 0; i < longest; i++) for (const l of lists) if (l[i] && !keys.includes(l[i])) keys.push(l[i]);
   for (const k of DEFAULT_KEYS) if (keys.length < 6 && !keys.includes(k)) keys.push(k);
-  return keys.filter((k) => LIBRARY.has(k)).slice(0, max);
+  return keys.slice(0, max);
 }
 
 /** The list a company shows: its own, or its sectors' template until someone edits it. */
+export const usesTemplate = (s: Startup) => !s.keyMetricsEdited && s.keyMetrics.length === 0;
+
 export function effectiveMetrics(s: Startup): KeyMetric[] {
-  if (s.keyMetrics.length) return s.keyMetrics;
+  if (!usesTemplate(s)) return s.keyMetrics;
   return templateKeys(s.sectors).map((key) => ({ key, value: null, asOf: "", note: "" }));
 }
-
-export const usesTemplate = (s: Startup) => s.keyMetrics.length === 0;
 
 export function metricValue(s: Startup, key: string): number | null {
   const def = LIBRARY.get(key);
@@ -99,23 +131,28 @@ export function metricValue(s: Startup, key: string): number | null {
 /** Path used for the source tag of a metric value. */
 export const metricProvPath = (key: string) => LIBRARY.get(key)?.path ?? `keyMetrics.${key}`;
 
-/** Writes a metric value: core metrics into their dossier field, the others into the company's list. */
+/** Writes a metric value: core metrics into their dossier field, the others into the company's list.
+ *  Editing a core value that is already shown leaves the list (and so the sector template) as it is. */
 export function setMetricValue(s: Startup, key: string, value: number | null): Startup {
   const def = LIBRARY.get(key);
-  let next = s;
-  if (def?.path) next = setPath(next, def.path, value);
-  const list = effectiveMetrics(next);
-  const has = list.some((m) => m.key === key);
-  const keyMetrics = has
-    ? list.map((m) => (m.key === key ? { ...m, value: def?.path ? null : value } : m))
-    : [...list, { key, value: def?.path ? null : value, asOf: "", note: "" }];
-  return { ...next, keyMetrics };
+  if (def?.path) {
+    const next = setPath(s, def.path, value);
+    const list = effectiveMetrics(next);
+    return list.some((m) => m.key === key)
+      ? next
+      : { ...next, keyMetrics: [...list, { key, value: null, asOf: "", note: "" }], keyMetricsEdited: true };
+  }
+  const list = effectiveMetrics(s);
+  const keyMetrics = list.some((m) => m.key === key)
+    ? list.map((m) => (m.key === key ? { ...m, value } : m))
+    : [...list, { key, value, asOf: "", note: "" }];
+  return { ...s, keyMetrics, keyMetricsEdited: true };
 }
 
 export function fmtMetric(unit: MetricUnit, v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return "—";
   switch (unit) {
-    case "$": return money(v);
+    case "$": return money(Math.abs(v) < 1000 ? Math.round(v * 100) / 100 : v);
     case "%": return pct(v, Number.isInteger(v) ? 0 : 1);
     case "x": return `${Number.isInteger(v) ? v : v.toFixed(1)}x`;
     case "months": return `${Number.isInteger(v) ? v : v.toFixed(1)} mo`;
@@ -136,26 +173,24 @@ export function median(values: number[]): number | null {
 /** Median of a metric across the other companies of a sector (the company itself excluded). */
 export function sectorMedian(all: Startup[], sector: string, key: string, exceptId?: string) {
   const vals = all
-    .filter((s) => s.id !== exceptId && s.sectors.includes(sector))
+    .filter((s) => s.id !== exceptId && hasSector(s, sector))
     .map((s) => metricValue(s, key))
     .filter((v): v is number => v != null);
   return { median: median(vals), n: vals.length };
 }
 
-/** Which of several values is best for this metric (by direction); null when direction is unknown. */
-export function bestIndex(def: MetricDef, values: (number | null)[]): number | null {
-  if (def.higherIsBetter == null) return null;
-  let best: number | null = null;
-  values.forEach((v, i) => {
-    if (v == null) return;
-    if (best == null || (def.higherIsBetter ? v > values[best]! : v < values[best]!)) best = i;
-  });
-  const present = values.filter((v) => v != null).length;
-  return present >= 2 ? best : null;
+/** Which of several values are best for this metric (ties included); empty when direction is unknown,
+ *  fewer than two values exist, or all values are equal. */
+export function bestIndices(def: MetricDef, values: (number | null)[]): Set<number> {
+  const present = values.filter((v): v is number => v != null);
+  if (def.higherIsBetter == null || present.length < 2) return new Set();
+  const best = def.higherIsBetter ? Math.max(...present) : Math.min(...present);
+  if (present.every((v) => v === best)) return new Set();
+  return new Set(values.flatMap((v, i) => (v === best ? [i] : [])));
 }
 
-/** Sectors that actually have companies, in the library order, then any others. */
+/** Sectors that actually have companies (canonical spelling), in the library order, then any others. */
 export function sectorsInUse(all: Startup[]): string[] {
-  const used = new Set(all.flatMap((s) => s.sectors));
+  const used = new Set(all.flatMap((s) => s.sectors.map(canonicalSector)));
   return [...ALL_SECTORS.filter((x) => used.has(x)), ...[...used].filter((x) => !(ALL_SECTORS as readonly string[]).includes(x)).sort()];
 }

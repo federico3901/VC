@@ -5,7 +5,8 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useMemo } from "react";
 import { StatusBadge } from "@/components/bits";
 import { MetricBars, MetricScatter } from "@/components/metric-charts";
-import { bestIndex, effectiveMetrics, fmtMetric, metricDef, metricValue, sectorsInUse, templateKeys, UNIT_LABEL } from "@/lib/metrics";
+import { Info } from "@/components/key-metrics";
+import { bestIndices, effectiveMetrics, fmtMetric, hasSector, metricDef, metricValue, sectorsInUse, templateKeys, UNIT_LABEL } from "@/lib/metrics";
 import { useStore } from "@/lib/store";
 
 const MAX_SUGGESTED = 8;
@@ -29,10 +30,12 @@ function CompareView() {
 
   const sectors = useMemo(() => sectorsInUse(startups), [startups]);
   const pool = useMemo(
-    () => (sector ? startups.filter((s) => s.sectors.includes(sector)) : startups).slice().sort((a, b) => a.name.localeCompare(b.name)),
+    () => (sector ? startups.filter((s) => hasSector(s, sector)) : startups).slice().sort((a, b) => a.name.localeCompare(b.name)),
     [startups, sector],
   );
   const selected = ids.map((id) => startups.find((s) => s.id === id)).filter((s): s is NonNullable<typeof s> => !!s);
+  // A focus left over from a company that is no longer selected must not grey out everyone.
+  const activeFocus = selected.some((s) => s.id === focus) ? focus : "";
 
   // Rows: the sector's suggested metrics first, then any other metric the selected companies track.
   const allKeys = useMemo(() => {
@@ -49,13 +52,17 @@ function CompareView() {
   const xKey = pick(params.get("x"), 0);
   const yKey = pick(params.get("y"), 1);
 
-  const toggle = (id: string) => update({ ids: (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]).join(",") || null });
+  const toggle = (id: string) =>
+    update({
+      ids: (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]).join(",") || null,
+      focus: ids.includes(id) && id === focus ? null : focus || null,
+    });
   const setSector = (sec: string) => {
     // Keep the companies that are still in the chosen sector; start from the whole sector otherwise.
-    const inSector = sec ? startups.filter((s) => s.sectors.includes(sec)) : startups;
+    const inSector = sec ? startups.filter((s) => hasSector(s, sec)) : startups;
     const kept = ids.filter((id) => inSector.some((s) => s.id === id));
     const next = kept.length ? kept : inSector.slice(0, MAX_SUGGESTED).map((s) => s.id);
-    update({ sector: sec || null, ids: next.join(",") || null, m: null, x: null, y: null });
+    update({ sector: sec || null, ids: next.join(",") || null, focus: next.includes(focus) ? focus : null, m: null, x: null, y: null });
   };
 
   if (!ready) return <main className="page" />;
@@ -84,7 +91,7 @@ function CompareView() {
             <option value="">All sectors</option>
             {sectors.map((x) => (
               <option key={x} value={x}>
-                {x} ({startups.filter((s) => s.sectors.includes(x)).length})
+                {x} ({startups.filter((s) => hasSector(s, x)).length})
               </option>
             ))}
           </select>
@@ -130,7 +137,7 @@ function CompareView() {
                     <th>Metric</th>
                     {selected.map((s) => (
                       <th key={s.id}>
-                        <Link href={`/companies/${s.id}#keymetrics`} style={{ color: s.id === focus ? "var(--signal)" : undefined }}>{s.name}</Link>
+                        <Link href={`/companies/${s.id}#keymetrics`} style={{ color: s.id === activeFocus ? "var(--signal)" : undefined }}>{s.name}</Link>
                         <div style={{ fontWeight: 400, marginTop: 2 }}><StatusBadge status={s.status} /></div>
                       </th>
                     ))}
@@ -140,15 +147,15 @@ function CompareView() {
                   {keys.map((k) => {
                     const def = metricDef(k, selected);
                     const vals = selected.map((s) => metricValue(s, k));
-                    const best = bestIndex(def, vals);
+                    const best = bestIndices(def, vals);
                     return (
                       <tr key={k}>
-                        <td title={def.definition}>
-                          {def.label} <span className="cmp-unit">{UNIT_LABEL[def.unit]}{def.higherIsBetter == null ? "" : def.higherIsBetter ? " · ↑ better" : " · ↓ better"}</span>
+                        <td>
+                          {def.label} <Info def={def} /> <span className="cmp-unit">{UNIT_LABEL[def.unit]}{def.higherIsBetter == null ? "" : def.higherIsBetter ? " · ↑ better" : " · ↓ better"}</span>
                         </td>
                         {vals.map((v, i) => (
-                          <td key={selected[i].id} className={v == null ? "missing" : i === best ? "best" : ""}>
-                            {i === best && "▲ "}
+                          <td key={selected[i].id} className={v == null ? "missing" : best.has(i) ? "best" : ""}>
+                            {best.has(i) && "▲ "}
                             {fmtMetric(def.unit, v)}
                           </td>
                         ))}
@@ -167,7 +174,7 @@ function CompareView() {
               </table>
             </div>
             <div className="faint" style={{ fontSize: 11.5, marginTop: 8 }}>
-              ▲ best value for metrics where higher or lower is clearly better. Hover a metric for its definition.
+              ▲ best value (ties included) for metrics where higher or lower is clearly better. Tap or hover ⓘ for a metric's definition.
             </div>
           </section>
 
@@ -196,7 +203,7 @@ function CompareView() {
                   const def = metricDef(barKey, selected);
                   return (
                     <MetricBars
-                      items={selected.map((s) => ({ id: s.id, name: s.name, value: metricValue(s, barKey), highlight: !focus || s.id === focus }))}
+                      items={selected.map((s) => ({ id: s.id, name: s.name, value: metricValue(s, barKey), highlight: !activeFocus || s.id === activeFocus }))}
                       label={def.label}
                       fmt={(v) => fmtMetric(def.unit, v)}
                       higherIsBetter={def.higherIsBetter}
@@ -208,7 +215,7 @@ function CompareView() {
                   const dy = metricDef(yKey, selected);
                   return (
                     <MetricScatter
-                      items={selected.map((s) => ({ id: s.id, name: s.name, x: metricValue(s, xKey), y: metricValue(s, yKey), highlight: !focus || s.id === focus }))}
+                      items={selected.map((s) => ({ id: s.id, name: s.name, x: metricValue(s, xKey), y: metricValue(s, yKey), highlight: !activeFocus || s.id === activeFocus }))}
                       xLabel={dx.label}
                       yLabel={dy.label}
                       fmtX={(v) => fmtMetric(dx.unit, v)}

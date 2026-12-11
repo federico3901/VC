@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  customKey, effectiveMetrics, fmtMetric, isCore, libraryMetrics, metricDef, metricProvPath, metricValue,
+  canonicalSector, customKey, effectiveMetrics, hasSector, fmtMetric, isCore, libraryMetrics, metricDef, metricProvPath, metricValue,
   sectorMedian, setMetricValue, templateKeys, UNIT_LABEL, usesTemplate, type MetricDef,
 } from "@/lib/metrics";
 import { SECTOR_KEYS } from "@/lib/metric-library";
@@ -24,12 +24,29 @@ export function keyMetricsProgress(s: Startup) {
 /** Definition of a metric: hover on desktop, tap or keyboard everywhere. Positioned against the
  *  window so it is never clipped by a scrolling table. */
 export function Info({ def }: { def: MetricDef }) {
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
   const show = (el: HTMLElement) => {
     const r = el.getBoundingClientRect();
     const width = Math.min(280, window.innerWidth - 24);
-    setPos({ top: r.bottom + 6, left: Math.max(12, Math.min(r.right - width, window.innerWidth - width - 12)) });
+    const below = window.innerHeight - r.bottom - 18;
+    const above = r.top - 18;
+    // Open downwards when there is room, otherwise upwards; never past the edges of the window.
+    const down = below >= 220 || below >= above;
+    const maxHeight = Math.min(320, Math.max(120, down ? below : above));
+    const top = down ? r.bottom + 6 : Math.max(12, r.top - 6 - maxHeight);
+    setPos({ top, left: Math.max(12, Math.min(r.right - width, window.innerWidth - width - 12)), maxHeight });
   };
+  useEffect(() => {
+    if (!pos) return;
+    const close = () => setPos(null);
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [pos]);
   return (
     <span className="km-info-wrap">
       <button
@@ -45,7 +62,7 @@ export function Info({ def }: { def: MetricDef }) {
         i
       </button>
       {pos && (
-        <span className="km-pop" role="tooltip" style={{ top: pos.top, left: pos.left }}>
+        <span className="km-pop" role="tooltip" style={{ top: pos.top, left: pos.left, maxHeight: pos.maxHeight }}>
           <strong>{def.label}</strong>
           <span>{def.definition}</span>
           {def.whyItMatters && <span className="muted">{def.whyItMatters}</span>}
@@ -61,7 +78,7 @@ export function KeyMetricsBody() {
   const editing = useEditing();
   const { startups } = useStore();
   const list = effectiveMetrics(s);
-  const primary = s.sectors[0];
+  const primary = s.sectors[0] ? canonicalSector(s.sectors[0]) : undefined;
 
   if (editing) return <KeyMetricsEditor list={list} />;
 
@@ -72,8 +89,8 @@ export function KeyMetricsBody() {
     <>
       {usesTemplate(s) && (
         <div className="muted" style={{ fontSize: 12.5, marginBottom: 12 }}>
-          {s.sectors.some((x) => SECTOR_KEYS[x])
-            ? `Suggested metrics for ${s.sectors.filter((x) => SECTOR_KEYS[x]).join(" · ")}.`
+          {s.sectors.some((x) => SECTOR_KEYS[canonicalSector(x)])
+            ? `Suggested metrics for ${s.sectors.map(canonicalSector).filter((x) => SECTOR_KEYS[x]).join(" · ")}.`
             : "General metrics: add a sector in Overview to get sector-specific ones."}{" "}
           Click Edit to fill values, add or remove metrics.
         </div>
@@ -117,7 +134,7 @@ export function KeyMetricsBody() {
           className="btn small"
           href={`/compare?${new URLSearchParams({
             ...(primary ? { sector: primary } : {}),
-            ids: [s.id, ...startups.filter((x) => x.id !== s.id && primary && x.sectors.includes(primary)).slice(0, 5).map((x) => x.id)].join(","),
+            ids: [s.id, ...startups.filter((x) => x.id !== s.id && primary && hasSector(x, primary)).slice(0, 5).map((x) => x.id)].join(","),
             focus: s.id,
           }).toString()}`}
         >
@@ -130,6 +147,7 @@ export function KeyMetricsBody() {
 
 function KeyMetricsEditor({ list }: { list: KeyMetric[] }) {
   const { s, replace } = useDossier();
+  const { startups } = useStore();
   const [adding, setAdding] = useState("");
   const [custom, setCustom] = useState<{ label: string; unit: MetricUnit; dir: "up" | "down" | "none" }>({ label: "", unit: "#", dir: "up" });
 
@@ -140,7 +158,8 @@ function KeyMetricsEditor({ list }: { list: KeyMetric[] }) {
     .sort((a, b) => Number(!!b.path) - Number(!!a.path) || a.label.localeCompare(b.label));
 
   // Every structural change materialises the list, so the template becomes the company's own.
-  const writeList = (fn: (l: KeyMetric[]) => KeyMetric[]) => replace((cur) => ({ ...cur, keyMetrics: fn(effectiveMetrics(cur)) }));
+  const writeList = (fn: (l: KeyMetric[]) => KeyMetric[]) =>
+    replace((cur) => ({ ...cur, keyMetrics: fn(effectiveMetrics(cur)), keyMetricsEdited: true }));
   const setValue = (key: string, v: number | null) =>
     replace((cur) => {
       const next = setMetricValue(cur, key, v);
@@ -208,8 +227,9 @@ function KeyMetricsEditor({ list }: { list: KeyMetric[] }) {
                       type="number"
                       step="any"
                       aria-label={`${def.label} value`}
-                      value={v == null ? "" : String(v)}
-                      onChange={(e) => setValue(m.key, e.target.value === "" ? null : Number(e.target.value))}
+                      // A number (not a string) lets React keep "1.0", "-0" or "2.50" exactly as typed.
+                      value={v ?? ""}
+                      onChange={(e) => setValue(m.key, e.target.value === "" || !Number.isFinite(e.target.valueAsNumber) ? null : e.target.valueAsNumber)}
                     />
                   </td>
                   <td>
@@ -257,7 +277,24 @@ function KeyMetricsEditor({ list }: { list: KeyMetric[] }) {
         {!usesTemplate(s) && (
           <button
             className="btn ghost small"
-            onClick={() => confirm("Replace this list with the suggested metrics for the company's sectors? Values of sector metrics you remove are lost.") && replace((cur) => ({ ...cur, keyMetrics: [] }))}
+            onClick={() => {
+              const keys = templateKeys(s.sectors);
+              const dropped = list.filter((m) => !keys.includes(m.key) && (metricValue(s, m.key) != null || m.asOf || m.note));
+              const msg = dropped.length
+                ? `Replace this list with the suggested metrics? These metrics are not suggested and will be removed with their values, dates and notes: ${dropped
+                    .map((m) => metricDef(m.key, s).label)
+                    .join(", ")}. Values of suggested metrics are kept.`
+                : "Replace this list with the suggested metrics for the company's sectors? Values of suggested metrics are kept.";
+              if (!confirm(msg)) return;
+              replace((cur) => {
+                const keep = new Map(effectiveMetrics(cur).map((m) => [m.key, m]));
+                const next = keys.map((k) => keep.get(k) ?? { key: k, value: null, asOf: "", note: "" });
+                const provenance = { ...cur.provenance };
+                for (const m of cur.keyMetrics) if (!keys.includes(m.key)) delete provenance[`keyMetrics.${m.key}`];
+                const hasData = next.some((m) => m.value != null || m.asOf || m.note);
+                return { ...cur, keyMetrics: hasData ? next : [], keyMetricsEdited: hasData, provenance };
+              });
+            }}
           >
             Reset to sector suggestions
           </button>
@@ -266,7 +303,22 @@ function KeyMetricsEditor({ list }: { list: KeyMetric[] }) {
 
       {adding === "__custom" && (
         <div className="card row" style={{ gap: 8 }}>
-          <input className="input" style={{ flex: 1, minWidth: 180 }} placeholder="Metric name, e.g. Pilot-to-paid conversion" value={custom.label} onChange={(e) => setCustom({ ...custom, label: e.target.value })} autoFocus />
+          <input
+            className="input"
+            style={{ flex: 1, minWidth: 180 }}
+            placeholder="Metric name, e.g. Pilot-to-paid conversion"
+            value={custom.label}
+            autoFocus
+            onChange={(e) => {
+              // Same name as another company's custom metric: reuse its unit and direction so they stay comparable.
+              const other = metricDef(customKey(e.target.value), startups);
+              setCustom(
+                other.label && e.target.value.trim() && startups.some((x) => x.keyMetrics.some((m) => m.key === customKey(e.target.value) && m.label))
+                  ? { label: e.target.value, unit: other.unit, dir: other.higherIsBetter == null ? "none" : other.higherIsBetter ? "up" : "down" }
+                  : { ...custom, label: e.target.value },
+              );
+            }}
+          />
           <select className="select" style={{ width: "auto" }} value={custom.unit} onChange={(e) => setCustom({ ...custom, unit: e.target.value as MetricUnit })} aria-label="Unit">
             {(Object.keys(UNIT_LABEL) as MetricUnit[]).map((u) => (
               <option key={u} value={u}>{UNIT_LABEL[u]}</option>

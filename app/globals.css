@@ -552,3 +552,20 @@ table.data tr.click:hover td { background: var(--hover); }
 .cmp-table td.missing { color: var(--faint); }
 .cmp-table .cmp-unit { font-size: 11px; color: var(--faint); }
 .sector-group + .sector-group { margin-top: 14px; }
+
+/* review fixes */
+.hbar-zero { position: absolute; top: -3px; bottom: -3px; width: 1px; background: var(--line-strong); }
+.km-pop { overflow: auto; }
+.sector-group { scroll-margin-top: calc(var(--top-h) + 16px); }
+.cmp-table th:first-child, .cmp-table td:first-child { box-shadow: -18px 0 0 var(--panel); }
+.cmp-table tbody tr:hover td:first-child { box-shadow: -18px 0 0 var(--hover); }
+@media (max-width: 700px) {
+  .cmp-table th:first-child, .cmp-table td:first-child { min-width: 120px; }
+  /* Key-metrics editor: one card per metric instead of a squeezed table row. */
+  .km-edit thead { display: none; }
+  .km-edit, .km-edit tbody { display: block; }
+  .km-edit tr { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .km-edit td { padding: 0; }
+  .km-edit td:first-child, .km-edit td:nth-child(4) { grid-column: 1 / -1; }
+  .km-edit td:first-child { padding-top: 0 !important; }
+}

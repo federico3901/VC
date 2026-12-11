@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
-import { sectorsInUse } from "@/lib/metrics";
+import { hasSector, sectorsInUse } from "@/lib/metrics";
 import { completeness, weightedScore } from "@/lib/model";
 import { date, money } from "@/lib/format";
 import { DEAL_STATUSES, STAGES, type Startup } from "@/lib/types";
@@ -32,7 +32,7 @@ export function PipelineTable({
     const list = startups
       .filter((s) => !status || s.status === status)
       .filter((s) => !stage || s.stage === stage)
-      .filter((s) => !sector || s.sectors.includes(sector))
+      .filter((s) => !sector || hasSector(s, sector))
       .filter(
         (s) =>
           !term ||

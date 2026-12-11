@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { useEffect } from "react";
-import { bestIndex, fmtMetric, metricDef, metricValue, sectorsInUse, templateKeys } from "@/lib/metrics";
+import { bestIndices, fmtMetric, hasSector, metricDef, metricValue, sectorsInUse, templateKeys } from "@/lib/metrics";
 import type { Startup } from "@/lib/types";
 import { Monogram, StatusBadge } from "./bits";
+import { Info } from "./key-metrics";
 
 const COLUMNS = 4;
 
@@ -18,7 +19,7 @@ export function SectorGroups({ startups }: { startups: Startup[] }) {
   const sectors = sectorsInUse(startups);
   const noSector = startups.filter((s) => !s.sectors.length);
   const groups: { sector: string; list: Startup[] }[] = [
-    ...sectors.map((sector) => ({ sector, list: startups.filter((s) => s.sectors.includes(sector)) })),
+    ...sectors.map((sector) => ({ sector, list: startups.filter((s) => hasSector(s, sector)) })),
     ...(noSector.length ? [{ sector: "", list: noSector }] : []),
   ];
 
@@ -27,11 +28,13 @@ export function SectorGroups({ startups }: { startups: Startup[] }) {
   return (
     <div>
       <p className="muted" style={{ margin: "0 0 12px", fontSize: 12.5 }}>
-        A company with more than one sector appears in each of them. Columns show the first key metrics suggested for the sector; ▲ marks the best value.
+        A company with more than one sector appears in each of them. Columns show the first key metrics suggested for the sector; ▲ marks the best value (ties included).
       </p>
       {groups.map(({ sector, list }) => {
         const keys = sector ? templateKeys([sector]).slice(0, COLUMNS) : [];
         const sorted = [...list].sort((a, b) => a.name.localeCompare(b.name));
+        // Best values per column, computed once (ties all marked).
+        const best = new Map(keys.map((k) => [k, bestIndices(metricDef(k), sorted.map((x) => metricValue(x, k)))]));
         return (
           <section key={sector || "none"} id={sector || "no-sector"} className="panel sector-group">
             <div className="panel-head">
@@ -55,7 +58,9 @@ export function SectorGroups({ startups }: { startups: Startup[] }) {
                     <th>Status</th>
                     <th>Stage</th>
                     {keys.map((k) => (
-                      <th key={k} className="r" title={metricDef(k).definition}>{metricDef(k).label}</th>
+                      <th key={k} className="r">
+                        {metricDef(k).label} <Info def={metricDef(k)} />
+                      </th>
                     ))}
                   </tr>
                 </thead>
@@ -72,10 +77,8 @@ export function SectorGroups({ startups }: { startups: Startup[] }) {
                       <td style={{ whiteSpace: "nowrap" }}>{s.stage || "—"}</td>
                       {keys.map((k) => {
                         const def = metricDef(k);
-                        const vals = sorted.map((x) => metricValue(x, k));
-                        const best = bestIndex(def, vals);
                         const v = metricValue(s, k);
-                        const isBest = best != null && sorted[best].id === s.id;
+                        const isBest = best.get(k)!.has(sorted.indexOf(s));
                         return (
                           <td key={k} className="r num" style={isBest ? { color: "var(--ok)", fontWeight: 600 } : v == null ? { color: "var(--faint)" } : undefined}>
                             {isBest && "▲ "}

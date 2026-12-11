@@ -6,6 +6,7 @@
 //   sees the same data. The browser keeps a local copy as a cache.
 // - Without Supabase everything stays in this browser's localStorage, as before.
 // In both modes, tabs of the same browser follow each other's changes instead of overwriting them.
+import { usePathname } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { normalizeStartup } from "./model";
 import { withStageHistory } from "./process";
@@ -75,12 +76,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const remote = backend === "supabase";
 
   // ---- initial load ----
+  // Not on /login: before sign-in the API answers 401 and nothing should be written. The load starts
+  // as soon as the user leaves that page (a full reload after sign-in, or a client-side link), once.
+  const onLogin = usePathname() === "/login";
+  const started = useRef(false);
   useEffect(() => {
-    let cancelled = false;
+    if (onLogin || started.current) return;
+    started.current = true;
     (async () => {
-      // Before sign-in the API answers 401 and nothing should be written: stay unloaded
-      // (signing in reloads the page, which loads the data).
-      if (window.location.pathname === "/login") return;
       const local = readLocal();
       try {
         const json = await api("/api/dossiers");
@@ -99,7 +102,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           try {
             localStorage.setItem(SYNCED, new Date().toISOString());
           } catch {}
-          if (cancelled) return;
           setStartups([...server, ...onlyLocal]);
           setBackend("supabase");
           setReady(true);
@@ -107,17 +109,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
       } catch (e) {
         // Supabase configured but unreachable / table missing: keep working locally and say why.
-        if (!cancelled) setSyncError((e as Error).message);
+        setSyncError((e as Error).message);
       }
-      if (cancelled) return;
       setStartups(local ?? sampleStartups());
       setBackend("local");
       setReady(true);
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  }, [onLogin]);
 
   // ---- local cache (both modes) ----
   useEffect(() => {

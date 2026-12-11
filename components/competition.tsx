@@ -113,7 +113,7 @@ export function CompetitorKpiEditor() {
       className="input"
       type="number"
       step="any"
-      value={v == null ? "" : String(v)}
+      value={v ?? ""}
       placeholder={placeholder}
       onChange={(e) => onChange(e.target.value === "" ? null : Number(e.target.value))}
     />

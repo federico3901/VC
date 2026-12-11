@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useContext, useState, type ReactNode } from "react";
+import { canonicalSector } from "@/lib/metrics";
 import { getPath, isFilled } from "@/lib/model";
 import { date, money, num, pct } from "@/lib/format";
 import type { Provenance, Startup } from "@/lib/types";
@@ -112,7 +113,11 @@ export function Field({
           className="input"
           defaultValue={((v as string[]) ?? []).join(", ")}
           placeholder="Comma separated"
-          onBlur={(e) => set(path, e.target.value.split(",").map((x) => x.trim()).filter(Boolean))}
+          onBlur={(e) => {
+            const tags = e.target.value.split(",").map((x) => x.trim()).filter(Boolean);
+            // Sectors use the library spelling ("saas" → "SaaS") so groups, templates and medians line up.
+            set(path, path === "sectors" ? [...new Set(tags.map(canonicalSector))] : tags);
+          }}
         />
       );
     } else {
@@ -121,7 +126,8 @@ export function Field({
           className="input"
           type={numeric ? "number" : type === "date" ? "date" : type === "month" ? "month" : type === "url" ? "url" : "text"}
           step="any"
-          value={v == null ? "" : String(v)}
+          // Numbers are passed as numbers so React keeps "1.0", "-0" or "2.50" exactly as typed.
+          value={v == null ? "" : (v as string | number)}
           placeholder={placeholder ?? (type === "money" ? "USD" : undefined)}
           onChange={(e) => {
             const raw = e.target.value;
@@ -236,7 +242,7 @@ export function ListEditor<T extends object>({
                       className="input"
                       type={c.type === "number" ? "number" : c.type === "date" ? "date" : "text"}
                       step="any"
-                      value={val == null ? "" : String(val)}
+                      value={val == null ? "" : (val as string | number)}
                       onChange={(e) =>
                         update(i, c.key, c.type === "number" ? (e.target.value === "" ? null : Number(e.target.value)) : e.target.value)
                       }

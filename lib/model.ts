@@ -70,6 +70,7 @@ export function emptyStartup(id: string, name: string): Startup {
     competitors: [],
     competitorKpis: DEFAULT_COMPETITOR_KPIS.map((k) => ({ ...k })),
     keyMetrics: [],
+    keyMetricsEdited: false,
     selfMetrics: {},
     thesis: { strengths: [], risks: [], openQuestions: [], recommendation: "" },
     scoring: DEFAULT_SCORING.map((c) => ({ ...c })),
@@ -207,6 +208,7 @@ export function normalizeStartup(raw: unknown): Startup {
           note: typeof m.note === "string" ? m.note : "",
         }))
     : [];
+  out.keyMetricsEdited = r.keyMetricsEdited === true || out.keyMetrics.length > 0;
   return out;
 }
 

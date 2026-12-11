@@ -27,7 +27,11 @@ export function MetricBars({
   const rows = items.filter((r) => r.value != null) as (BarItem & { value: number })[];
   rows.sort((a, b) => (higherIsBetter === false ? a.value - b.value : b.value - a.value));
   const missing = items.filter((r) => r.value == null).map((r) => r.name);
-  const max = Math.max(1e-9, ...rows.map((r) => Math.abs(r.value)));
+  // Zero baseline: negative values extend left of it, so the worst value is never the longest bar.
+  const neg = Math.max(0, ...rows.map((r) => -r.value));
+  const pos = Math.max(0, ...rows.map((r) => r.value));
+  const span = pos + neg || 1;
+  const zero = (neg / span) * 100;
   return (
     <div>
       {rows.map((r) => (
@@ -47,12 +51,14 @@ export function MetricBars({
             {r.suffix && <span className="muted" style={{ fontWeight: 400 }}> {r.suffix}</span>}
           </span>
           <div className="track">
+            {neg > 0 && <div className="hbar-zero" style={{ left: `${zero}%` }} />}
             <div
               className="fill"
               style={{
-                width: `${(Math.abs(r.value) / max) * 100}%`,
+                left: `${r.value < 0 ? zero - (-r.value / span) * 100 : zero}%`,
+                width: `${(Math.abs(r.value) / span) * 100}%`,
                 background: r.highlight ? "var(--signal)" : "var(--faint)",
-                opacity: r.value < 0 ? 0.55 : 1,
+                borderRadius: r.value < 0 ? "4px 0 0 4px" : undefined,
               }}
             />
           </div>
@@ -79,9 +85,11 @@ function niceMax(v: number) {
 
 /** Axis range that always includes 0 and extends to negative values when there are any. */
 function range(vals: number[]): [number, number] {
-  const hi = niceMax(Math.max(0, ...vals));
-  const lo = Math.min(0, ...vals) < 0 ? -niceMax(-Math.min(...vals)) : 0;
-  return [lo, hi];
+  const max = Math.max(...vals);
+  const min = Math.min(...vals);
+  const hi = max > 0 ? niceMax(max) : 0;
+  const lo = min < 0 ? -niceMax(-min) : 0;
+  return hi === lo ? [lo, lo + 1] : [lo, hi];
 }
 
 export interface ScatterItem {
@@ -145,6 +153,7 @@ export function MetricScatter({
           );
         })}
         {x0 < 0 && <line x1={sx(0)} x2={sx(0)} y1={pad.t} y2={H - pad.b} stroke="var(--line-strong)" />}
+        {y0 < 0 && <line x1={pad.l} x2={W - pad.r} y1={sy(0)} y2={sy(0)} stroke="var(--line-strong)" />}
         <text className="axis" x={(pad.l + W - pad.r) / 2} y={H - 4} textAnchor="middle">{xLabel} →</text>
         <text className="axis" transform={`translate(12 ${(pad.t + H - pad.b) / 2}) rotate(-90)`} textAnchor="middle">{yLabel} →</text>
         {pts.map((p) => (
