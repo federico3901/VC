@@ -86,7 +86,7 @@ async function api(path: string, init?: RequestInit) {
 const PENDING = `${KEY}.pending`;
 const LEGACY_UNSAVED = `${KEY}.unsaved`; // the previous format (edits kept after a sign-out)
 
-interface PendingEntry {
+export interface PendingEntry {
   tab: string;
   who?: string | null; // the account that made it (null: unknown, e.g. the cloud was unreachable)
   at?: string; // when it was last edited
@@ -94,15 +94,51 @@ interface PendingEntry {
   kind: "save" | "delete";
   data?: Startup;
   base?: Startup | null; // the copy the edit started from (null: created here)
+  rev?: number | null; // its server revision (null: unknown, e.g. created here or made offline)
+  sent?: boolean; // a save or delete was on its way when this was written: it may have gone through
+  sentRev?: number | null; // the revision that request was based on
 }
 
 // Replayed later than this, an edit only fills fields nobody else changed meanwhile: on fields both
-// sides changed, the server's (newer) value stays. Older than KEEP_DAYS, it is dropped.
+// sides changed, the server's (newer) value stays, and a company deleted meanwhile stays deleted.
+// Older than KEEP_DAYS, it is dropped.
 const FRESH_MS = 60 * 60_000;
 const KEEP_DAYS = 30;
 
 let tabId: string | null = null;
 const thisTab = () => (tabId ??= `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
+
+// Open tabs say they are alive every 20 s (hidden tabs may run timers only once a minute). A tab's
+// journal entries are replayed by another tab only once it is gone: while it is open it saves them
+// itself, and replaying a snapshot of them elsewhere could overwrite what it saves next.
+const TABS = `${KEY}.tabs`;
+const ALIVE_MS = 150_000;
+function readTabs(): Record<string, number> {
+  try {
+    const j = JSON.parse(localStorage.getItem(TABS) || "{}");
+    return j && typeof j === "object" && !Array.isArray(j) ? j : {};
+  } catch {
+    return {};
+  }
+}
+function beat(alive = true) {
+  try {
+    const now = Date.now();
+    const tabs = readTabs();
+    for (const [k, v] of Object.entries(tabs)) if (typeof v !== "number" || now - v > ALIVE_MS) delete tabs[k];
+    if (alive) tabs[thisTab()] = now;
+    else delete tabs[thisTab()];
+    if (Object.keys(tabs).length) localStorage.setItem(TABS, JSON.stringify(tabs));
+    else localStorage.removeItem(TABS);
+  } catch {}
+}
+function liveTabs(): Set<string> {
+  const now = Date.now();
+  return new Set(Object.entries(readTabs()).filter(([k, v]) => k !== thisTab() && typeof v === "number" && now - v < ALIVE_MS).map(([k]) => k));
+}
+
+// The account last signed in here, to label work done while the cloud could not be reached.
+const YOU = `${KEY}.you`;
 
 function readJournal(): PendingEntry[] {
   const out: PendingEntry[] = [];
@@ -116,9 +152,11 @@ function readJournal(): PendingEntry[] {
   try {
     const raw = localStorage.getItem(LEGACY_UNSAVED);
     const u = raw ? JSON.parse(raw) : null;
+    const at = u && typeof u.at === "string" ? u.at : new Date(0).toISOString();
     if (u && Array.isArray(u.items))
-      for (const it of u.items) if (it && typeof it.id === "string" && it.data) out.push({ tab: "legacy", id: it.id, kind: "save", data: it.data, base: it.base ?? null });
-    if (u && Array.isArray(u.deleted)) for (const id of u.deleted) if (typeof id === "string") out.push({ tab: "legacy", id, kind: "delete" });
+      for (const it of u.items)
+        if (it && typeof it.id === "string" && it.data) out.push({ tab: "legacy", at, id: it.id, kind: "save", data: it.data, base: it.base ?? null });
+    if (u && Array.isArray(u.deleted)) for (const id of u.deleted) if (typeof id === "string") out.push({ tab: "legacy", at, id, kind: "delete" });
   } catch {}
   return out;
 }
@@ -139,6 +177,66 @@ function writeJournal(mine: PendingEntry[], others?: PendingEntry[]) {
     if (entries.length) localStorage.setItem(PENDING, JSON.stringify({ v: 2, entries }));
     else localStorage.removeItem(PENDING);
   } catch {}
+}
+
+/**
+ * Applies work left in the journal to the list just loaded from the server. Per company, entries are
+ * taken in the order they were made, and the newest decides between saving and deleting.
+ * - A save that was on its way when the page closed (`sent`) is skipped once the company changed
+ *   since: it went through, or was overtaken by a newer edit.
+ * - Otherwise the edit is merged into the server copy: it wins on fields both sides changed if
+ *   nobody changed the company since, or if it is recent; else the server's values stay.
+ * - A company that was deleted meanwhile is re-created only by recent work (or work on a company
+ *   created here).
+ * - A deletion is applied only if the company is still at the revision that was deleted.
+ */
+export function replayJournal(entries: PendingEntry[], start: Startup[], server: Startup[], revMap: Record<string, number> | undefined, now: number) {
+  let list = [...start];
+  const saves = new Map<string, { base: Startup | null; rev: number | null; at?: string }>();
+  const deletes = new Map<string, number>();
+  const age = (e: PendingEntry) => now - (Date.parse(e.at ?? "") || now);
+  const byId = new Map<string, PendingEntry[]>();
+  for (const e of [...entries].sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""))) byId.set(e.id, [...(byId.get(e.id) ?? []), e]);
+  for (const [id, es] of byId) {
+    const srv = server.find((x) => x.id === id);
+    const srvRev = revMap?.[id];
+    const last = es[es.length - 1];
+    if (last.kind === "delete") {
+      if (srv && last.rev != null && srvRev === last.rev) {
+        list = list.filter((x) => x.id !== id);
+        deletes.set(id, last.rev);
+      }
+      continue;
+    }
+    let cur = list.find((x) => x.id === id);
+    let at: string | undefined;
+    let applied = false;
+    for (const e of es.slice(es.map((x) => x.kind).lastIndexOf("delete") + 1)) {
+      if (e.kind !== "save" || !e.data) continue;
+      const mine = normalizeStartup(e.data);
+      if (mine.sample) continue;
+      const fresh = age(e) < FRESH_MS;
+      const unchanged = srv != null && e.rev != null && srvRev === e.rev;
+      if (e.sent) {
+        const notLanded = srv ? e.sentRev != null && srvRev === e.sentRev : e.sentRev == null && fresh;
+        if (!notLanded) continue;
+      }
+      if (!cur) {
+        if (e.base && !fresh) continue; // deleted meanwhile, and this is old work
+        cur = mine;
+      } else {
+        const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(id, mine.name));
+        cur = normalizeStartup(unchanged || fresh || !srv ? merge3(from, mine, cur) : merge3(from, cur, mine));
+      }
+      at = e.at;
+      applied = true;
+    }
+    if (!applied || !cur || (srv && JSON.stringify(cur) === JSON.stringify(srv))) continue;
+    const next = cur;
+    list = list.some((x) => x.id === id) ? list.map((x) => (x.id === id ? next : x)) : [next, ...list];
+    saves.set(id, { base: srv ?? null, rev: srvRev ?? null, at });
+  }
+  return { list, saves, deletes };
 }
 
 function goToLogin() {
@@ -166,7 +264,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const unloading = useRef(false); // the page is going away: send what is left with keepalive
   // Work the server has not confirmed yet (also in the journal): id → the copy the edit started from.
   const pending = useRef(new Map<string, Startup | null>());
+  const pendingRev = useRef(new Map<string, number | null>()); // the server revision of that copy
   const pendingDel = useRef(new Set<string>());
+  const delRev = useRef(new Map<string, number | null>()); // the revision that was deleted
   const editedAt = useRef(new Map<string, string>());
   const who = useRef<string | null>(null); // the signed-in account, from the initial load
   const journaling = useRef(false); // on with Supabase, also while it could not be reached at load
@@ -190,13 +290,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!journaling.current) return;
     const tab = thisTab();
     const now = new Date().toISOString();
-    const stamp = (id: string) => ({ tab, who: who.current, at: editedAt.current.get(id) ?? now, id });
+    const stamp = (id: string) => ({
+      tab,
+      who: who.current,
+      at: editedAt.current.get(id) ?? now,
+      id,
+      ...(saving.current.has(id) ? { sent: true, sentRev: revs.current.get(id) ?? null } : {}),
+    });
     const entries: PendingEntry[] = [];
     for (const [id, base] of pending.current) {
       const data = latest.current.find((x) => x.id === id);
-      if (data) entries.push({ ...stamp(id), kind: "save", data, base });
+      if (data) entries.push({ ...stamp(id), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
     }
-    for (const id of pendingDel.current) entries.push({ ...stamp(id), kind: "delete" });
+    for (const id of pendingDel.current) entries.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null });
     writeJournal(entries, others);
   }, []);
 
@@ -233,33 +339,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // the current server copy and save it. Only the same account's work is replayed; another
           // account's stays in the journal for when that person signs in here again.
           who.current = typeof json.you === "string" ? json.you : null;
+          try {
+            if (who.current) localStorage.setItem(YOU, who.current);
+          } catch {}
           const journal = readJournal();
           const now = Date.now();
           const age = (e: PendingEntry) => now - (Date.parse(e.at ?? "") || now);
+          const expired = (e: PendingEntry) => age(e) >= KEEP_DAYS * 86_400_000;
           // Team-password work (or work whose author is unknown) is anyone's; a person's is only theirs.
           const mineToReplay = (e: PendingEntry) =>
             !e.who || e.who === "team" || !who.current || e.who === who.current;
-          const replay = journal.filter((e) => mineToReplay(e) && age(e) < KEEP_DAYS * 86_400_000);
-          const keep = journal.filter((e) => !mineToReplay(e) && age(e) < KEEP_DAYS * 86_400_000);
-          for (const e of replay) {
-            if (e.kind !== "save" || !e.data) continue;
-            const mine = normalizeStartup(e.data);
-            if (mine.sample) continue;
-            const i = list.findIndex((x) => x.id === e.id);
-            if (i >= 0) {
-              const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(e.id, mine.name));
-              // Recent work wins on fields both sides changed (as when editing live); older work does not.
-              list[i] = normalizeStartup(age(e) < FRESH_MS ? merge3(from, mine, list[i]) : merge3(from, list[i], mine));
-            } else list = [mine, ...list];
-            dirty.current.add(e.id);
-            pending.current.set(e.id, server.find((x) => x.id === e.id) ?? null);
-            if (e.at) editedAt.current.set(e.id, e.at);
+          const alive = liveTabs();
+          const ofLiveTab = (e: PendingEntry) => alive.has(e.tab);
+          const replay = journal.filter((e) => !ofLiveTab(e) && !expired(e) && mineToReplay(e));
+          const keep = journal.filter((e) => ofLiveTab(e) || (!expired(e) && !mineToReplay(e)));
+          const r = replayJournal(replay, list, server, json.revs, now);
+          list = r.list;
+          for (const [id, s] of r.saves) {
+            dirty.current.add(id);
+            pending.current.set(id, s.base);
+            pendingRev.current.set(id, s.rev);
+            if (s.at) editedAt.current.set(id, s.at);
           }
-          for (const e of replay) {
-            if (e.kind !== "delete" || dirty.current.has(e.id) || !list.some((x) => x.id === e.id)) continue;
-            list = list.filter((x) => x.id !== e.id);
-            deleted.current.add(e.id);
-            pendingDel.current.add(e.id);
+          for (const [id, rev] of r.deletes) {
+            deleted.current.add(id);
+            pendingDel.current.add(id);
+            delRev.current.set(id, rev);
           }
           journaling.current = true;
           latest.current = list;
@@ -281,6 +386,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setSyncError((e as Error).message);
         degraded.current = true;
         journaling.current = true;
+        try {
+          who.current = localStorage.getItem(YOU);
+        } catch {}
       }
       setStartups(local ?? sampleStartups());
       setBackend("local");
@@ -452,24 +560,37 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSync("saving");
     const done = new Set<string>();
     let failed = false;
-    try {
-      for (const id of ups) {
-        await saveOne(id);
-        done.add(id);
-        // Confirmed. Edits made during the save start from what was just saved.
-        if (dirty.current.has(id)) pending.current.set(id, parse(bases.current.get(id)));
-        else {
-          pending.current.delete(id);
-          editedAt.current.delete(id);
-        }
-      }
-      for (const id of dels) {
-        await api(`/api/dossiers/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: unloading.current });
-        done.add(id);
-        revs.current.delete(id);
-        bases.current.delete(id);
-        pendingDel.current.delete(id);
+    const up = async (id: string) => {
+      await saveOne(id);
+      done.add(id);
+      // Confirmed. Edits made during the save start from what was just saved.
+      if (dirty.current.has(id)) {
+        pending.current.set(id, parse(bases.current.get(id)));
+        pendingRev.current.set(id, revs.current.get(id) ?? null);
+      } else {
+        pending.current.delete(id);
+        pendingRev.current.delete(id);
         editedAt.current.delete(id);
+      }
+    };
+    const del = async (id: string) => {
+      await api(`/api/dossiers/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: unloading.current });
+      done.add(id);
+      revs.current.delete(id);
+      bases.current.delete(id);
+      pendingDel.current.delete(id);
+      delRev.current.delete(id);
+      editedAt.current.delete(id);
+    };
+    try {
+      if (unloading.current) {
+        // The page is going away: send everything now (later requests would never start).
+        const results = await Promise.allSettled([...ups.map(up), ...dels.map(del)]);
+        const err = results.find((x): x is PromiseRejectedResult => x.status === "rejected");
+        if (err) throw err.reason;
+      } else {
+        for (const id of ups) await up(id);
+        for (const id of dels) await del(id);
       }
       setSync("idle");
       setSyncError(null);
@@ -496,7 +617,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     (id: string) => {
       editedAt.current.set(id, new Date().toISOString());
       if (remote) {
-        if (!pending.current.has(id)) pending.current.set(id, parse(bases.current.get(id)));
+        if (!pending.current.has(id)) {
+          pending.current.set(id, parse(bases.current.get(id)));
+          pendingRev.current.set(id, revs.current.get(id) ?? null);
+        }
         pendingDel.current.delete(id);
         deleted.current.delete(id);
         dirty.current.add(id);
@@ -505,7 +629,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // `latest` still holds the copy from before this edit.
         const before = latest.current.find((x) => x.id === id);
         if (before?.sample) return;
-        if (!pending.current.has(id)) pending.current.set(id, before ?? null);
+        if (!pending.current.has(id)) {
+          pending.current.set(id, before ?? null);
+          pendingRev.current.set(id, null);
+        }
         pendingDel.current.delete(id);
       }
     },
@@ -519,11 +646,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         dirty.current.delete(id);
         deleted.current.add(id);
         pending.current.delete(id);
+        pendingRev.current.delete(id);
         pendingDel.current.add(id);
+        delRev.current.set(id, revs.current.get(id) ?? null);
       } else if (degraded.current) {
+        // Offline the revision is unknown: the deletion is only applied if this tab saves it itself.
         const createdHere = pending.current.has(id) && pending.current.get(id) === null;
         pending.current.delete(id);
-        if (!createdHere) pendingDel.current.add(id);
+        pendingRev.current.delete(id);
+        if (!createdHere) {
+          pendingDel.current.add(id);
+          delRev.current.set(id, null);
+        }
       }
     },
     [remote],
@@ -574,19 +708,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
   }, [remote, flush, adopt, signedOut]);
 
+  // ---- this tab is open (see TABS) ----
+  useEffect(() => {
+    beat();
+    const t = setInterval(() => beat(), 20_000);
+    return () => clearInterval(t);
+  }, []);
+
   // Save pending changes before the page goes away (the journal keeps them if this does not finish).
   useEffect(() => {
     const onHide = () => {
-      persist();
       if (timer.current) clearTimeout(timer.current);
       timer.current = null;
       if (dirty.current.size || deleted.current.size) {
         unloading.current = true;
-        flushRef.current();
+        void flushRef.current();
       }
+      // After the requests went out: those still on their way are marked as sent.
+      persist();
+      beat(false);
     };
-    const onShow = () => {
+    const onShow = (e: PageTransitionEvent) => {
       unloading.current = false;
+      beat();
+      // Back from the browser's page cache: another tab may have taken over this tab's unsaved work
+      // meanwhile. Reload rather than save it a second time.
+      if (e.persisted && (pending.current.size || pendingDel.current.size)) window.location.reload();
     };
     window.addEventListener("pagehide", onHide);
     window.addEventListener("pageshow", onShow);
@@ -598,11 +745,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const save = useCallback(
     (s: Startup, basedOn?: Startup) => {
+      // Built from an older copy (e.g. a Notion sync that took a few seconds) of a company deleted
+      // meanwhile: it stays deleted.
+      if (basedOn && (pendingDel.current.has(s.id) || !latest.current.some((x) => x.id === s.id))) return;
       setStartups((all) => {
         const prev = all.find((x) => x.id === s.id);
-        // Built from an older copy (e.g. a Notion sync that took a few seconds): keep what changed
-        // here meanwhile, and apply only what this save changed.
-        const mine = basedOn && prev && JSON.stringify(prev) !== JSON.stringify(basedOn) ? normalizeStartup(merge3(basedOn, s, prev)) : s;
+        // Built from an older copy: what changed here meanwhile (by hand, a teammate, Claude) wins;
+        // this save only adds what it changed and nobody else did.
+        const mine = basedOn && prev && JSON.stringify(prev) !== JSON.stringify(basedOn) ? normalizeStartup(merge3(basedOn, prev, s)) : s;
         const next = withStageHistory(prev, mine);
         return prev ? all.map((x) => (x.id === s.id ? next : x)) : [next, ...all];
       });

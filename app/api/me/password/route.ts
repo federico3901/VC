@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 // POST { current, next }: change your own password. Other devices are signed out; this one stays in.
 export async function POST(req: Request) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession({ allowPending: true });
+  const s = await requireSession({ allowPending: true, fresh: true });
   if (s instanceof NextResponse) return s;
   if (s.kind !== "user") return NextResponse.json({ error: "Sign in with your own account to change a password." }, { status: 400 });
   const body = await readJson<{ current: string; next: string }>(req);

@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 type Ctx = { params: Promise<{ id: string }> };
 
 async function own(id: string) {
-  const s = await requireSession();
+  const s = await requireSession({ fresh: true });
   if (s instanceof NextResponse) return s;
   if (s.kind !== "user") return NextResponse.json({ error: "Sign in with your personal account." }, { status: 400 });
   const c = await getConnection(id);

@@ -146,5 +146,10 @@ grant select, insert, update, delete on
   to service_role;
 grant usage, select on sequence public.audit_log_id_seq, public.dossiers_rev_seq to service_role;
 
+-- Version of this file, so the app can tell when it should be run again (Settings → Database).
+create or replace function public.topline_schema_version() returns integer
+  language sql immutable as $$ select 3 $$;
+grant execute on function public.topline_schema_version() to service_role;
+
 -- Make the new tables visible to the API straight away.
 notify pgrst, 'reload schema';

@@ -42,12 +42,18 @@ export async function getSession(): Promise<Session | null> {
 /**
  * The session, or the error response to return (401 signed out, 403 not admin or temporary
  * password not changed yet, 503 database down). `allowPending` lets someone who still has a
- * temporary password reach their profile to change it.
+ * temporary password reach their profile to change it. `fresh` re-reads the account instead of
+ * trusting the 15 s cache: used for security changes (passwords, accounts, sign-outs, AI approvals),
+ * so a session ended on another server instance cannot make them meanwhile.
  */
-export async function requireSession(opts: { admin?: boolean; allowPending?: boolean } = {}): Promise<Session | NextResponse> {
+export async function requireSession(opts: { admin?: boolean; allowPending?: boolean; fresh?: boolean } = {}): Promise<Session | NextResponse> {
   let s: Session | null;
   try {
     s = await getSession();
+    if (s?.kind === "user" && opts.fresh) {
+      const u = await getUser(s.user.id, true);
+      s = u && !u.disabled && u.session_version === s.user.session_version ? { ...s, user: u, isAdmin: u.role === "admin" } : null;
+    }
   } catch (e) {
     return NextResponse.json({ error: `Cannot check your sign-in: ${(e as Error).message}` }, { status: 503 });
   }

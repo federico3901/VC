@@ -29,7 +29,7 @@ export async function GET() {
 // PATCH: edit your own profile (name, username, email).
 export async function PATCH(req: Request) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession({ allowPending: true });
+  const s = await requireSession({ allowPending: true, fresh: true });
   if (s instanceof NextResponse) return s;
   if (s.kind !== "user") return NextResponse.json({ error: "Sign in with your own account to edit a profile." }, { status: 400 });
   const body = (await req.json().catch(() => ({}))) as { displayName?: unknown; username?: unknown; email?: unknown };

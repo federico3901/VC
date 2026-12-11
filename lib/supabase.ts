@@ -108,17 +108,23 @@ export async function pg(path: string, init: RequestInit & { prefer?: string } =
 }
 const rest = pg;
 
-// Supabase cuts every response at its "max rows" setting (1000 by default) without an error, so
-// whole-table reads go page by page, in a stable order.
+// Supabase cuts every response at its "max rows" setting (1000 by default, possibly less) without
+// an error, so whole-table reads go page by page: each page starts after the last id of the previous
+// one (rows added or removed meanwhile cannot shift others), until a page comes back empty.
 const PAGE = 1000;
-async function allRows<T>(path: string): Promise<T[]> {
+async function allRows<T extends { id: string }>(path: string): Promise<T[]> {
   const out: T[] = [];
-  for (let offset = 0; ; offset += PAGE) {
-    const res = await rest(`${path}&order=id.asc&limit=${PAGE}&offset=${offset}`);
+  const seen = new Set<string>();
+  let after: string | null = null;
+  for (let i = 0; i < 1000; i++) {
+    const from: string = after == null ? "" : `&id=gt.${encodeURIComponent(after)}`;
+    const res = await rest(`${path}${from}&order=id.asc&limit=${PAGE}`);
     const rows = (await res.json()) as T[];
-    out.push(...rows);
-    if (rows.length < PAGE) return out;
+    if (!rows.length) break;
+    for (const r of rows) if (!seen.has(r.id)) (seen.add(r.id), out.push(r));
+    after = rows[rows.length - 1].id;
   }
+  return out;
 }
 
 /** Every dossier, most recently updated first. */
@@ -129,7 +135,7 @@ export async function listDossiers(withRev = false): Promise<DossierRow[]> {
 
 /** Just the id and revision of every dossier: cheap enough to poll. */
 export async function listRevs(): Promise<{ id: string; rev: number }[]> {
-  return allRows("dossiers?select=id,rev");
+  return allRows<{ id: string; rev: number }>("dossiers?select=id,rev");
 }
 
 export async function getDossiers(ids: string[]): Promise<DossierRow[]> {

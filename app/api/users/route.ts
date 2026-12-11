@@ -23,7 +23,7 @@ export async function GET() {
 // shown once, that the member changes at first sign-in.
 export async function POST(req: Request) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession({ admin: true });
+  const s = await requireSession({ admin: true, fresh: true });
   if (s instanceof NextResponse) return s;
   if (s.kind !== "user") return NextResponse.json({ error: "Set up accounts first." }, { status: 409 });
   const body = await readJson<{ username: string; displayName: string; email: string; role: Role }>(req);

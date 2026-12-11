@@ -91,6 +91,8 @@ export async function accountsEnabled(): Promise<boolean> {
     if (config && !accountsSeen && appPassword()) return false; // not cached: checked again next time
     throw new PgError(`Cannot check accounts: ${schema.error}`, 503);
   }
+  // Accounts were in use here and their tables now look missing: something is wrong, not "no accounts".
+  if (!schema.v2 && accountsSeen) throw new PgError("Cannot check accounts: the account tables are not reachable.", 503);
   let value = false;
   if (schema.v2) {
     const res = await pg("app_users?role=eq.admin&disabled=eq.false&select=id&limit=1");

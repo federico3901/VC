@@ -15,7 +15,7 @@ const TABS: { id: Tab; label: string; hint: string }[] = [
 
 interface Status {
   supabase: { configured: boolean; url?: string; ref?: string | null; dashboardUrl?: string | null; sqlEditorUrl?: string | null; tableUrl?: string | null };
-  schema: { configured: boolean; dossiers: boolean; rev: boolean; v2: boolean; missing: string[]; error?: string };
+  schema: { configured: boolean; dossiers: boolean; rev: boolean; v2: boolean; missing: string[]; version?: number; upToDate?: boolean; error?: string };
   sql: string;
   app: { origin: string; mcpUrl: string };
 }
@@ -92,7 +92,7 @@ function Settings() {
         <section className="settings-body">
           {tab === "profile" && <ProfileTab me={me} reload={reload} first={params.get("first") === "1"} next={params.get("next")} />}
           {tab === "team" && <TeamTab me={me} status={status} statusError={statusError} reload={reload} recheck={() => loadStatus(true)} />}
-          {tab === "connections" && <ConnectionsTab me={me} status={status} />}
+          {tab === "connections" && <ConnectionsTab me={me} status={status} recheck={() => loadStatus(true)} />}
           {tab === "activity" && <ActivityTab me={me} />}
         </section>
       </div>
@@ -613,12 +613,12 @@ interface Connection {
   lastUsedAt: string | null;
 }
 
-function ConnectionsTab({ me, status }: { me: Me; status: Status | null }) {
+function ConnectionsTab({ me, status, recheck }: { me: Me; status: Status | null; recheck: () => Promise<void> }) {
   return (
     <div className="stack-v" style={{ gap: 16 }}>
       <NotionCard me={me} />
       <AiCard me={me} status={status} />
-      <DatabaseCard status={status} />
+      <DatabaseCard me={me} status={status} recheck={recheck} />
     </div>
   );
 }
@@ -852,9 +852,11 @@ function AiCard({ me, status }: { me: Me; status: Status | null }) {
   );
 }
 
-function DatabaseCard({ status }: { status: Status | null }) {
+function DatabaseCard({ me, status, recheck }: { me: Me; status: Status | null; recheck: () => Promise<void> }) {
+  const [checking, setChecking] = useState(false);
   if (!status) return null;
   const sb = status.supabase;
+  const update = status.schema.v2 && status.schema.upToDate === false;
   return (
     <Card title="Database" sub="Where the dossiers are saved and shared with the team.">
       {!sb.configured ? (
@@ -878,7 +880,39 @@ function DatabaseCard({ status }: { status: Status | null }) {
             )}
           </span>
           <span className="muted">Tables</span>
-          <span>{status.schema.v2 ? "All set up" : status.schema.dossiers ? `Companies only — missing: ${status.schema.missing.join(", ")}` : "Not set up"}</span>
+          <span>
+            {status.schema.v2 ? (update ? "Set up — an update is available" : "All set up") : status.schema.dossiers ? `Companies only — missing: ${status.schema.missing.join(", ")}` : "Not set up"}
+          </span>
+        </div>
+      )}
+      {sb.configured && update && me.isAdmin && (
+        <div className="settings-msg" style={{ marginTop: 12 }}>
+          <p style={{ margin: "0 0 8px" }}>
+            Run the setup SQL once more to add the latest safeguards (for example: the team can never be left without an admin). It keeps all data and can be
+            run any number of times.
+          </p>
+          <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <Copy text={status.sql} label="Copy SQL" />
+            {sb.sqlEditorUrl && (
+              <a href={sb.sqlEditorUrl} target="_blank" rel="noreferrer">
+                Open the SQL Editor ↗
+              </a>
+            )}
+            <button
+              className="btn small"
+              disabled={checking}
+              onClick={async () => {
+                setChecking(true);
+                try {
+                  await recheck();
+                } finally {
+                  setChecking(false);
+                }
+              }}
+            >
+              {checking ? "Checking…" : "Check again"}
+            </button>
+          </span>
         </div>
       )}
     </Card>

@@ -13,7 +13,7 @@ type Ctx = { params: Promise<{ id: string }> };
 // PATCH { displayName?, email?, role?, disabled?, resetPassword? }: admin edits a member.
 export async function PATCH(req: Request, { params }: Ctx) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession({ admin: true });
+  const s = await requireSession({ admin: true, fresh: true });
   if (s instanceof NextResponse) return s;
   if (s.kind !== "user") return NextResponse.json({ error: "Set up accounts first." }, { status: 409 });
   const { id } = await params;
@@ -61,7 +61,7 @@ export async function PATCH(req: Request, { params }: Ctx) {
 // DELETE: admin removes a member. Their AI connections are revoked too. Notes they wrote stay.
 export async function DELETE(req: Request, { params }: Ctx) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession({ admin: true });
+  const s = await requireSession({ admin: true, fresh: true });
   if (s instanceof NextResponse) return s;
   if (s.kind !== "user") return NextResponse.json({ error: "Set up accounts first." }, { status: 409 });
   const { id } = await params;

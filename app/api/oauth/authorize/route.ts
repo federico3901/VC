@@ -69,7 +69,7 @@ export async function GET(req: Request) {
 // POST { query, decision: "allow" | "deny", scope }: records the decision and returns where to go next.
 export async function POST(req: Request) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession();
+  const s = await requireSession({ fresh: true });
   if (s instanceof NextResponse) return s;
   if (s.kind !== "user") return NextResponse.json({ error: "Sign in with your personal account." }, { status: 409 });
   const body = await readJson<{ query: string; decision: string; scope: string }>(req);

@@ -65,7 +65,7 @@ async function resolveInput(body: { token?: unknown; database?: unknown }) {
 // POST { token?, database }: tests a token + database without saving.
 export async function POST(req: Request) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession({ admin: true });
+  const s = await requireSession({ admin: true, fresh: true });
   if (s instanceof NextResponse) return s;
   const { token, db } = await resolveInput(await readJson(req));
   if (!token) return NextResponse.json({ ok: false, error: "Paste the Notion token (it starts with ntn_ or secret_)." }, { status: 400 });
@@ -81,7 +81,7 @@ export async function POST(req: Request) {
 // PUT { token?, database }: tests and saves. The token is stored encrypted; leave it empty to keep the saved one.
 export async function PUT(req: Request) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession({ admin: true });
+  const s = await requireSession({ admin: true, fresh: true });
   if (s instanceof NextResponse) return s;
   if (!(await schemaStatus()).v2) return NextResponse.json({ error: "Run the setup SQL first (Settings → Team)." }, { status: 409 });
   const { token, db } = await resolveInput(await readJson(req));
@@ -99,7 +99,7 @@ export async function PUT(req: Request) {
 // DELETE: forget the connection saved here; the app goes back to the Vercel variables (if any).
 export async function DELETE(req: Request) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
-  const s = await requireSession({ admin: true });
+  const s = await requireSession({ admin: true, fresh: true });
   if (s instanceof NextResponse) return s;
   await clearNotionSetting();
   await logEvent({ ...actorOf(s), via: "", action: "notion.disconnect", summary: "Removed the Notion connection saved in Settings" });
