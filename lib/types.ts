@@ -31,6 +31,7 @@ export interface Provenance {
 }
 
 export interface Person {
+  rid?: string; // row identity (lib/rowid.ts)
   name: string;
   role: string;
   background: string;
@@ -42,17 +43,20 @@ export interface Person {
 }
 
 export interface CapRow {
+  rid?: string; // row identity (lib/rowid.ts)
   holder: string;
   kind: "Founders" | "Investors" | "ESOP" | "Other";
   pct: number; // fully diluted %, pre-round
 }
 
 export interface UseOfFunds {
+  rid?: string; // row identity (lib/rowid.ts)
   label: string;
   pct: number;
 }
 
 export interface Product {
+  rid?: string; // row identity (lib/rowid.ts)
   name: string;
   summary: string;
   maturity: string;
@@ -63,6 +67,7 @@ export interface Product {
 }
 
 export interface Competitor {
+  rid?: string; // row identity (lib/rowid.ts)
   name: string;
   description: string;
   funding: string;
@@ -98,11 +103,13 @@ export interface CompetitorKpi {
 }
 
 export interface KpiPoint {
+  rid?: string; // row identity (lib/rowid.ts)
   month: string; // YYYY-MM
   mrr: number;
 }
 
 export interface ScoreCriterion {
+  rid?: string; // row identity (lib/rowid.ts)
   criterion: string;
   weight: number; // percentage weight, criteria sum to 100
   score: number | null; // 1–5
@@ -113,6 +120,7 @@ export type DDStatus = "To do" | "In progress" | "Done" | "Red flag";
 export const DD_STATUSES: DDStatus[] = ["To do", "In progress", "Done", "Red flag"];
 
 export interface DDItem {
+  rid?: string; // row identity (lib/rowid.ts)
   area: string;
   item: string;
   status: DDStatus;
@@ -120,6 +128,7 @@ export interface DDItem {
 }
 
 export interface DocumentLink {
+  rid?: string; // row identity (lib/rowid.ts)
   name: string;
   kind: "Deck" | "Data room" | "Financials" | "Drive" | "Memo" | "Other";
   url: string;

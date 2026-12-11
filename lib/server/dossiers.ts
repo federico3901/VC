@@ -5,6 +5,7 @@ import "server-only";
 import { dossierProblems } from "@/lib/dossier-fields";
 import { normalizeStartup, slugify } from "@/lib/model";
 import { withStageHistory } from "@/lib/process";
+import { withRowIds } from "@/lib/rowid";
 import { getDossier, insertDossier, listDossiers, updateDossierIf } from "@/lib/supabase";
 import type { Startup } from "@/lib/types";
 import { logEvent, type AuditEntry } from "./audit";
@@ -70,7 +71,8 @@ export function diff(a: unknown, b: unknown, path = ""): Change[] {
 }
 
 const short = (v: unknown) => {
-  const t = typeof v === "string" ? v : JSON.stringify(v);
+  // Row ids (lib/rowid.ts) are internal: not shown in Activity.
+  const t = typeof v === "string" ? v : JSON.stringify(v, (k, x) => (k === "rid" ? undefined : x));
   return t.length > 300 ? `${t.slice(0, 300)}…` : t;
 };
 
@@ -92,7 +94,8 @@ export async function mutateDossier(
     if (!row) throw new DossierError(`Company "${id}" not found.`);
     const prev = normalizeStartup(row.data);
     if (prev.sample) throw new DossierError(`${prev.name} is a sample company and cannot be changed.`);
-    const next = normalizeStartup(withStageHistory(prev, fn(structuredClone(prev))));
+    // Rows the change added get a random identity (lib/rowid.ts).
+    const next = normalizeStartup(withRowIds(withStageHistory(prev, fn(structuredClone(prev))), "new"));
     next.id = prev.id;
     // Only refuse problems this change introduces: an odd value saved earlier (e.g. an old status)
     // must not block every AI change to the company.

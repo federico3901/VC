@@ -15,6 +15,7 @@ import { CHANNELS, companyPath, PROCESS } from "@/lib/process";
 import { DEAL_STATUSES, STAGES, type Confidence, type MetricUnit, type NoteEntry, type Source, type Startup } from "@/lib/types";
 import { listEvents } from "@/lib/server/audit";
 import { createDossier, DossierError, loadAll, mutateDossier, resolveCompany, type Actor } from "@/lib/server/dossiers";
+import { withoutRids } from "@/lib/rowid";
 import type { AiAuth } from "@/lib/server/oauth";
 
 const INSTRUCTIONS = `Topline Intake holds Topline Ventures' company dossiers (deal flow): overview, product, market, team, traction, round, key metrics, thesis, scoring, due diligence and a notes timeline.
@@ -109,17 +110,17 @@ function dossierView(s: Startup, all: Startup[], sections: readonly string[], fu
     });
   }
   if (want("description")) out.description = s.description;
-  if (want("products")) out.products = s.products;
+  if (want("products")) out.products = withoutRids(s.products);
   if (want("market")) out.market = s.market;
-  if (want("team")) out.team = s.team.map(({ notionId: _n, ...p }) => p);
-  if (want("traction")) Object.assign(out, { traction: s.traction, kpi_history: s.kpiHistory });
-  if (want("round")) Object.assign(out, { round: s.round, use_of_funds: s.useOfFunds, cap_table: s.capTable });
+  if (want("team")) out.team = withoutRids(s.team).map(({ notionId: _n, ...p }) => p);
+  if (want("traction")) Object.assign(out, { traction: s.traction, kpi_history: withoutRids(s.kpiHistory) });
+  if (want("round")) Object.assign(out, { round: s.round, use_of_funds: withoutRids(s.useOfFunds), cap_table: withoutRids(s.capTable) });
   if (want("key_metrics")) out.key_metrics = keyMetricsOf(s, all);
-  if (want("competition")) out.competitors = s.competitors;
+  if (want("competition")) out.competitors = withoutRids(s.competitors);
   if (want("thesis")) out.thesis = s.thesis;
-  if (want("scoring")) out.scoring = s.scoring;
-  if (want("dd")) out.due_diligence = s.dd;
-  if (want("documents")) out.documents = s.documents;
+  if (want("scoring")) out.scoring = withoutRids(s.scoring);
+  if (want("dd")) out.due_diligence = withoutRids(s.dd);
+  if (want("documents")) out.documents = withoutRids(s.documents);
   if (want("process")) out.process = { ...s.process, path: companyPath(s) };
   if (want("notes")) {
     const notes = [...s.notes].sort((a, b) => b.date.localeCompare(a.date));

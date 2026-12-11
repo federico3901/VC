@@ -13,6 +13,7 @@ import { usePathname } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { merge3, same } from "./merge";
 import { emptyStartup, normalizeStartup } from "./model";
+import { withRowIds } from "./rowid";
 import { withStageHistory } from "./process";
 import { sampleStartups } from "./sample";
 import type { Startup } from "./types";
@@ -358,6 +359,42 @@ function goToLogin() {
 
 const parse = (json: string | undefined): Startup | null => (json ? (JSON.parse(json) as Startup) : null);
 
+/**
+ * Saves of ours that got no answer, against the server copy `theirs` (read after them): `landed` is
+ * the copy of the one that went through, known from its receipt (`receipts`: ids confirmed) or because
+ * `theirs` is exactly that copy; `unsureOnly` when one may have gone through but that cannot be told
+ * (then, where both sides changed a field, the server's value stays: it may be a teammate's later change).
+ */
+function settle(tries: Attempt[] | undefined, theirs: Startup, receipts?: Set<string> | null): { landed: Startup | null; unsureOnly: boolean } {
+  if (!tries?.length) return { landed: null, unsureOnly: false };
+  const newest = [...tries].reverse();
+  const proven = newest.find((a) => receipts?.has(a.saveId));
+  if (proven) return { landed: normalizeStartup(JSON.parse(proven.body)), unsureOnly: false };
+  for (const a of newest) {
+    const copy = normalizeStartup(JSON.parse(a.body));
+    if (same(copy, theirs)) return { landed: copy, unsureOnly: false };
+  }
+  return { landed: null, unsureOnly: true };
+}
+
+/** Which of these saves are known to have gone through (null: cannot tell). */
+async function receiptsFor(id: string, tries: Attempt[] | undefined): Promise<Set<string> | null> {
+  if (!tries?.length) return null;
+  try {
+    const json = await api(`/api/dossiers?ids=${encodeURIComponent(id)}&saves=${tries.map((a) => a.saveId).join(",")}`);
+    return Array.isArray(json.landed) ? new Set<string>(json.landed.filter((x: unknown) => typeof x === "string")) : null;
+  } catch (e) {
+    if (e instanceof SignedOut) throw e;
+    return null;
+  }
+}
+
+/**
+ * Rows added by an edit get a random identity (lib/rowid.ts); a new company's rows (e.g. the default
+ * DD checklist) one derived from their content, the same everywhere.
+ */
+const withIds = (prev: Startup | undefined, next: Startup) => withRowIds(next, prev ? "new" : "content");
+
 /** One save request: its id, the revision it was based on and the copy it carried. */
 type Attempt = { saveId: string; rev: number | null; body: string };
 
@@ -587,7 +624,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   /** Puts a server copy into the list; this browser's unsaved edits to it are merged on top. */
-  const adopt = useCallback((all: Startup[], revMap: Record<string, number>, gone: string[] = []) => {
+  const adopt = useCallback((all: Startup[], revMap: Record<string, number>, gone: string[] = [], receipts: Set<string> | null = null) => {
     // A copy read before this browser's own save finished is older than what it has: ignore it.
     // A company being saved right now is left alone: if someone else changed it, that save gets a
     // conflict and merges both versions itself.
@@ -599,15 +636,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     gone = gone.filter((id) => !saving.current.has(id));
     if (!list.length && !gone.length) return;
     // The copies this browser's edits started from, read now: remember() below replaces them before
-    // React runs the update.
+    // React runs the update. Same for saves of ours that got no answer (see settle).
     const baseOf = new Map(list.map((t) => [t.id, bases.current.get(t.id)]));
+    const triesOf = new Map(list.map((t) => [t.id, unsure.current.get(t.id)]));
     setStartups((cur) => {
       let next = [...cur];
       for (const theirs of list) {
         const i = next.findIndex((x) => x.id === theirs.id);
         if (i >= 0 && pending.current.has(theirs.id)) {
-          const base = parse(baseOf.get(theirs.id)) ?? normalizeStartup(emptyStartup(theirs.id, next[i].name));
-          next[i] = normalizeStartup(merge3(base, next[i], theirs));
+          const { landed, unsureOnly } = settle(triesOf.get(theirs.id), theirs, receipts);
+          const base = landed ?? parse(baseOf.get(theirs.id)) ?? normalizeStartup(emptyStartup(theirs.id, next[i].name));
+          next[i] = normalizeStartup(unsureOnly ? merge3(base, theirs, next[i]) : merge3(base, next[i], theirs));
           // The unsaved work now starts from their copy (idempotent: React may run this twice). Earlier
           // saves with no answer are settled by it: either in it, or refused (based on an older revision).
           pending.current.set(theirs.id, theirs);
@@ -642,7 +681,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const attempt: Attempt = { saveId: newSaveId(), rev: rev ?? null, body };
       inflight.current.set(id, attempt);
       // No answer, or a server error: it may still have been applied. Kept until a save is confirmed.
-      const maybe = () => unsure.current.set(id, [...(unsure.current.get(id) ?? []), attempt].slice(-5));
+      // At most 5: the first (based on the same revision as the rest, it is the one most likely to have
+      // gone through) and the latest.
+      const maybe = () => {
+        const all = [...(unsure.current.get(id) ?? []), attempt];
+        unsure.current.set(id, all.length > 5 ? [all[0], ...all.slice(-4)] : all);
+      };
       let res: Response;
       let json: { rev?: number; error?: string; conflict?: boolean; data?: unknown };
       try {
@@ -679,8 +723,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const mine = latest.current.find((x) => x.id === id);
       if (!mine) return; // deleted here meanwhile
       // Created on both sides at once: what each side filled in is kept (this browser wins ties).
-      const from = base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs;
-      const merged = normalizeStartup(merge3(from, mine, theirs));
+      let from = base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs;
+      // A save of ours that got no answer may be in their copy. If it is exactly their copy, it went
+      // through: start from it. If that cannot be told, their values stay where both sides changed.
+      const tries = unsure.current.get(id);
+      let { landed, unsureOnly } = settle(tries, theirs);
+      if (unsureOnly) ({ landed, unsureOnly } = settle(tries, theirs, await receiptsFor(id, tries)));
+      if (landed) from = landed;
+      const merged = normalizeStartup(unsureOnly ? merge3(from, theirs, mine) : merge3(from, mine, theirs));
       if (typeof json.rev === "number") revs.current.set(id, json.rev);
       else revs.current.delete(id);
       bases.current.set(id, JSON.stringify(theirs));
@@ -849,8 +899,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           if (!server) return;
           const changed = Object.keys(server).filter((id) => revs.current.get(id) !== server[id] && !pendingDel.current.has(id));
           const gone = [...revs.current.keys()].filter((id) => !(id in server));
-          const json = changed.length ? await api(`/api/dossiers?ids=${changed.slice(0, 200).join(",")}`) : { dossiers: [], revs: {} };
-          adopt((json.dossiers as unknown[]).map(normalizeStartup), json.revs ?? {}, gone);
+          // Saves of ours with no answer, to those companies: ask whether they went through (see settle).
+          const asked = changed.flatMap((id) => (pending.current.has(id) ? (unsure.current.get(id) ?? []).map((a) => a.saveId) : []));
+          const json = changed.length
+            ? await api(`/api/dossiers?ids=${changed.slice(0, 200).join(",")}${asked.length ? `&saves=${asked.slice(-100).join(",")}` : ""}`)
+            : { dossiers: [], revs: {} };
+          const receipts = Array.isArray(json.landed) ? new Set<string>(json.landed.filter((x: unknown) => typeof x === "string")) : null;
+          adopt((json.dossiers as unknown[]).map(normalizeStartup), json.revs ?? {}, gone, receipts);
           return;
         }
         const before = saves.current;
@@ -932,7 +987,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // Built from an older copy: what changed here meanwhile (by hand, a teammate, Claude) wins;
         // this save only adds what it changed and nobody else did.
         const mine = basedOn && prev && JSON.stringify(prev) !== JSON.stringify(basedOn) ? normalizeStartup(merge3(basedOn, prev, s)) : s;
-        const next = withStageHistory(prev, mine);
+        const next = withIds(prev, withStageHistory(prev, mine));
         return prev ? all.map((x) => (x.id === s.id ? next : x)) : [next, ...all];
       });
       markDirty(s.id);
@@ -941,7 +996,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   );
   const update = useCallback(
     (id: string, fn: (s: Startup) => Startup) => {
-      setStartups((all) => all.map((x) => (x.id === id ? withStageHistory(x, fn(x)) : x)));
+      setStartups((all) => all.map((x) => (x.id === id ? withIds(x, withStageHistory(x, fn(x))) : x)));
       markDirty(id);
     },
     [markDirty],

@@ -1,3 +1,4 @@
+import { withRowIds } from "./rowid";
 import type { CompetitorKpi, DDItem, Product, ScoreCriterion, Startup } from "./types";
 
 export const DEFAULT_SCORING: ScoreCriterion[] = [
@@ -209,7 +210,8 @@ export function normalizeStartup(raw: unknown): Startup {
         }))
     : [];
   out.keyMetricsEdited = r.keyMetricsEdited === true || out.keyMetrics.length > 0;
-  return out;
+  // Rows saved before they had an identity get one derived from their content (lib/rowid.ts).
+  return withRowIds(out, "content");
 }
 
 /** The company's own value for a KPI: typed-in value first, then the linked dossier field. */
