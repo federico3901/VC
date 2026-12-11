@@ -8,6 +8,7 @@ export const dynamic = "force-dynamic";
 //   ?revs=1     → only { id: revision } (cheap: the browser polls it to pick up others' changes)
 //   ?ids=a,b    → just those dossiers
 // `revs` is present once the database has revision numbers (supabase/schema.sql).
+// `you` identifies the account (or the team password), so unsaved work is replayed only for its author.
 export async function GET(req: Request) {
   const s = await requireSession();
   if (s instanceof NextResponse) return s;
@@ -36,6 +37,8 @@ export async function GET(req: Request) {
     }
     return NextResponse.json({
       configured: true,
+      // Who is signed in: the browser keeps unsaved work per account (lib/store.tsx).
+      you: s.kind === "user" ? `u:${s.user.id}` : "team",
       dossiers: rows.map((r) => r.data),
       ...(hasRev ? { revs: Object.fromEntries(rows.map((r) => [r.id, r.rev ?? 0])) } : {}),
     });

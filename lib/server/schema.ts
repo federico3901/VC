@@ -13,17 +13,19 @@ export interface SchemaStatus {
   v2: boolean; // everything in schema.sql
   missing: string[];
   error?: string;
+  /** HTTP status of that error: 400/401/403 = configuration (wrong URL or key), else the database is unreachable. */
+  errorStatus?: number;
 }
 
 let cached: { at: number; status: SchemaStatus } | null = null;
 
-async function exists(path: string): Promise<boolean | string> {
+async function exists(path: string): Promise<boolean | PgError> {
   try {
     await pg(path);
     return true;
   } catch (e) {
     if (e instanceof PgError && (e.code === "PGRST205" || e.code === "42703" || e.code === "42P01" || e.status === 404)) return false;
-    return (e as Error).message;
+    return e instanceof PgError ? e : new PgError((e as Error).message, 502);
   }
 }
 
@@ -40,7 +42,8 @@ export async function schemaStatus(force = false): Promise<SchemaStatus> {
     exists("dossiers?select=rev&limit=1"),
     ...V2_TABLES.map((t) => exists(`${t}?select=*&limit=1`)),
   ]);
-  const error = checks.find((c): c is string => typeof c === "string");
+  const failure = checks.find((c): c is PgError => c instanceof PgError);
+  const error = failure?.message;
   const names = ["dossiers", "dossiers.rev", ...V2_TABLES];
   const missing = names.filter((_, i) => checks[i] !== true);
   const status: SchemaStatus = {
@@ -49,7 +52,7 @@ export async function schemaStatus(force = false): Promise<SchemaStatus> {
     rev: checks[1] === true,
     v2: missing.length === 0,
     missing,
-    ...(error ? { error } : {}),
+    ...(failure ? { error, errorStatus: failure.status } : {}),
   };
   // An error (network, Supabase down) is not an answer: check again on the next request.
   cached = error ? null : { at: Date.now(), status };

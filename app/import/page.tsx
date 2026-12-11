@@ -47,7 +47,7 @@ export default function ImportPage() {
 
   async function importOne(d: NotionDeal) {
     const r = await syncDeal(d.pageId, startups);
-    save(r.startup);
+    save(r.startup, r.base);
     return r;
   }
 

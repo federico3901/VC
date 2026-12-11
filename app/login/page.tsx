@@ -36,21 +36,34 @@ function Login() {
     e.preventDefault();
     setBusy(true);
     setError(null);
-    const res = await fetch("/api/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(accounts ? { username, password } : { password }),
-    });
+    let res: Response;
+    try {
+      res = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(accounts ? { username, password } : { password }),
+      });
+    } catch {
+      setError("Cannot reach the app right now. Check your connection.");
+      setBusy(false);
+      return;
+    }
+    const json = await res.json().catch(() => ({}));
     if (res.ok) {
-      const json = await res.json().catch(() => ({}));
       // Only follow same-site paths. A temporary password has to be changed first.
       const safe = safeNext(params.get("next"));
       window.location.href = json.mustChangePassword ? `/settings?tab=profile&first=1&next=${encodeURIComponent(safe)}` : safe;
       return;
     }
-    const json = await res.json().catch(() => ({}));
-    setError(json.error ?? "Login failed");
     setBusy(false);
+    // The server says which form applies now (accounts were set up, or the database is unreachable).
+    if (json.mode === "unknown") setMode("unknown");
+    else if ((json.mode === "accounts" || json.mode === "shared") && json.mode !== mode) {
+      setMode(json.mode);
+      setError(json.mode === "accounts" ? "Personal accounts are on: sign in with your username and password." : "Enter the team password.");
+      return;
+    }
+    setError(json.error ?? "Login failed");
   }
 
   return (

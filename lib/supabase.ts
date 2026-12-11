@@ -108,15 +108,28 @@ export async function pg(path: string, init: RequestInit & { prefer?: string } =
 }
 const rest = pg;
 
+// Supabase cuts every response at its "max rows" setting (1000 by default) without an error, so
+// whole-table reads go page by page, in a stable order.
+const PAGE = 1000;
+async function allRows<T>(path: string): Promise<T[]> {
+  const out: T[] = [];
+  for (let offset = 0; ; offset += PAGE) {
+    const res = await rest(`${path}&order=id.asc&limit=${PAGE}&offset=${offset}`);
+    const rows = (await res.json()) as T[];
+    out.push(...rows);
+    if (rows.length < PAGE) return out;
+  }
+}
+
+/** Every dossier, most recently updated first. */
 export async function listDossiers(withRev = false): Promise<DossierRow[]> {
-  const res = await rest(`dossiers?select=id,data,updated_at${withRev ? ",rev" : ""}&order=updated_at.desc`);
-  return res.json();
+  const rows = await allRows<DossierRow>(`dossiers?select=id,data,updated_at${withRev ? ",rev" : ""}`);
+  return rows.sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
 }
 
 /** Just the id and revision of every dossier: cheap enough to poll. */
 export async function listRevs(): Promise<{ id: string; rev: number }[]> {
-  const res = await rest("dossiers?select=id,rev");
-  return res.json();
+  return allRows("dossiers?select=id,rev");
 }
 
 export async function getDossiers(ids: string[]): Promise<DossierRow[]> {

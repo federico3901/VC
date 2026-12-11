@@ -1,5 +1,7 @@
 // Who is making this request. Every API route checks it (the middleware only checks the cookie's
-// signature): an account that was disabled, deleted or signed out elsewhere stops working at once.
+// signature): an account that was disabled, deleted or signed out elsewhere stops working within
+// seconds (each server instance keeps an account row for up to 15 s; the instance that made the change
+// at once).
 import "server-only";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";

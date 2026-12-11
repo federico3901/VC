@@ -2,15 +2,22 @@
 // `base` is the version both started from, `mine` has this browser's edits, `theirs` is what was
 // saved meanwhile (a teammate, Claude…). Changes on different fields are both kept; when both
 // changed the same field, this browser's value wins (the person is editing it right now).
-// Lists of objects with an `id` (e.g. notes) are merged item by item, so two people adding a note
-// at the same time both keep theirs. Other lists are treated as one value.
+// Lists:
+// - items with an identity (`id`, e.g. notes; `key`, e.g. key metrics) are merged item by item, so two
+//   people adding or editing different items both keep theirs;
+// - lists of plain values (sectors, thesis lines) are merged as sets: what each side added or
+//   removed is applied;
+// - other lists of objects (products, team, DD items…) are merged position by position, plus what
+//   each side appended at the end. If either side removed rows, the positions no longer line up and
+//   this browser's list is kept as a whole.
 
 type Json = unknown;
+type Item = Record<string, Json>;
 
 const same = (a: Json, b: Json) => JSON.stringify(a) === JSON.stringify(b);
-const isObj = (v: Json): v is Record<string, Json> => !!v && typeof v === "object" && !Array.isArray(v);
-const hasIds = (v: Json): v is { id: string }[] =>
-  Array.isArray(v) && v.every((x) => isObj(x) && typeof x.id === "string");
+const isObj = (v: Json): v is Item => !!v && typeof v === "object" && !Array.isArray(v);
+const isPrimitive = (v: Json) => v === null || ["string", "number", "boolean"].includes(typeof v);
+const keyed = (v: Json, field: string): v is Item[] => Array.isArray(v) && v.every((x) => isObj(x) && typeof x[field] === "string");
 
 export function merge3<T>(base: T, mine: T, theirs: T): T {
   return mergeValue(base, mine, theirs) as T;
@@ -22,26 +29,51 @@ function mergeValue(base: Json, mine: Json, theirs: Json): Json {
   if (same(theirs, base)) return mine; // only I changed it
   if (isObj(mine) && isObj(theirs)) {
     const b = isObj(base) ? base : {};
-    const out: Record<string, Json> = {};
+    const out: Item = {};
     for (const k of new Set([...Object.keys(mine), ...Object.keys(theirs)])) {
       const v = mergeValue(b[k], mine[k], theirs[k]);
       if (v !== undefined) out[k] = v;
     }
     return out;
   }
-  if (hasIds(mine) && hasIds(theirs) && (base === undefined || hasIds(base))) return mergeById((base as { id: string }[]) ?? [], mine, theirs);
+  if (Array.isArray(mine) && Array.isArray(theirs)) {
+    const b = Array.isArray(base) ? base : base === undefined || base === null ? [] : null;
+    if (b) {
+      for (const field of ["id", "key"])
+        if (keyed(mine, field) && keyed(theirs, field) && keyed(b, field)) return mergeBy(field, b, mine, theirs);
+      if ([...b, ...mine, ...theirs].every(isPrimitive)) return mergeSet(b, mine, theirs);
+      if (mine.length >= b.length && theirs.length >= b.length) return mergeByPosition(b, mine, theirs);
+    }
+  }
   return mine; // both changed the same value: keep this browser's
 }
 
-function mergeById(base: { id: string }[], mine: { id: string }[], theirs: { id: string }[]): Json {
-  const B = new Map(base.map((x) => [x.id, x]));
-  const M = new Map(mine.map((x) => [x.id, x]));
-  const T = new Map(theirs.map((x) => [x.id, x]));
-  const out: Json[] = [];
+/** Lists of plain values: keep my order, drop what they removed, add what they added. */
+function mergeSet(base: Json[], mine: Json[], theirs: Json[]): Json[] {
+  const has = (list: Json[], v: Json) => list.some((x) => same(x, v));
+  const out = mine.filter((v) => !(has(base, v) && !has(theirs, v)));
+  for (const v of theirs) if (!has(base, v) && !has(out, v)) out.push(v);
+  return out;
+}
+
+/** Rows without an identity, when neither side removed any: merge row by row, then append both sides' new rows. */
+function mergeByPosition(base: Json[], mine: Json[], theirs: Json[]): Json[] {
+  const out = base.map((b, i) => mergeValue(b, mine[i], theirs[i]));
+  const mineNew = mine.slice(base.length);
+  const theirsNew = theirs.slice(base.length).filter((t) => !mineNew.some((m) => same(m, t)));
+  return [...out, ...mineNew, ...theirsNew];
+}
+
+function mergeBy(field: string, base: Item[], mine: Item[], theirs: Item[]): Json {
+  const idOf = (x: Item) => x[field] as string;
+  const B = new Map(base.map((x) => [idOf(x), x]));
+  const M = new Map(mine.map((x) => [idOf(x), x]));
+  const T = new Map(theirs.map((x) => [idOf(x), x]));
+  const out: Item[] = [];
   for (const m of mine) {
-    const t = T.get(m.id);
-    const b = B.get(m.id);
-    if (t) out.push(mergeValue(b, m, t));
+    const t = T.get(idOf(m));
+    const b = B.get(idOf(m));
+    if (t) out.push(mergeValue(b, m, t) as Item);
     else if (!b) out.push(m); // I added it
     else if (!same(m, b)) out.push(m); // they deleted it but I changed it: keep mine
     // else: they deleted it and I did not touch it → drop
@@ -49,12 +81,12 @@ function mergeById(base: { id: string }[], mine: { id: string }[], theirs: { id:
   // Items only they have: added by them (kept, in their position) or deleted by me (dropped,
   // unless they changed it after I deleted it).
   theirs.forEach((t, i) => {
-    if (M.has(t.id)) return;
-    const b = B.get(t.id);
+    if (M.has(idOf(t))) return;
+    const b = B.get(idOf(t));
     if (b && same(b, t)) return; // I deleted it
     // Insert near its position in their list: right after the previous item we kept.
-    const prev = theirs.slice(0, i).reverse().find((x) => out.some((o) => (o as { id: string }).id === x.id));
-    const at = prev ? out.findIndex((o) => (o as { id: string }).id === prev.id) + 1 : 0;
+    const prev = theirs.slice(0, i).reverse().find((x) => out.some((o) => idOf(o) === idOf(x)));
+    const at = prev ? out.findIndex((o) => idOf(o) === idOf(prev)) + 1 : 0;
     out.splice(at, 0, t);
   });
   return out;

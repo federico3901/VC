@@ -5,9 +5,10 @@
 //   saved to the server, and changes made elsewhere (teammates, Claude) are picked up when the window
 //   regains focus and every few seconds while it is visible. Saves carry the revision they started
 //   from: if someone saved in between, both changes are merged (lib/merge.ts) instead of one
-//   silently overwriting the other. The browser keeps a local copy as a cache.
+//   silently overwriting the other. The browser keeps a local copy as a cache, and a journal of the
+//   work the server has not confirmed yet, so nothing is lost on reload, sign-out or an outage.
 // - Without Supabase everything stays in this browser's localStorage, as before.
-// In both modes, tabs of the same browser follow each other's changes instead of overwriting them.
+// Tabs of the same browser follow each other's changes instead of overwriting them.
 import { usePathname } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { merge3 } from "./merge";
@@ -29,7 +30,8 @@ interface Store {
   sync: SyncState;
   syncError: string | null;
   get: (id: string) => Startup | undefined;
-  save: (s: Startup) => void;
+  /** `basedOn`: the copy `s` was built from, if it may be older than the current one (keeps changes made meanwhile). */
+  save: (s: Startup, basedOn?: Startup) => void;
   update: (id: string, fn: (s: Startup) => Startup) => void;
   remove: (id: string) => void;
   removeMany: (ids: string[]) => void;
@@ -77,35 +79,73 @@ async function api(path: string, init?: RequestInit) {
   return json;
 }
 
-// Edits that could not be saved because the session ended. They are kept here, and merged back in
-// (and saved) after the next sign-in, instead of being replaced by the server copy.
-const UNSAVED = `${KEY}.unsaved`;
-interface Unsaved {
-  at: string;
-  items: { id: string; data: Startup; base: Startup | null }[];
-  deleted: string[];
+// ---- journal of work the server has not confirmed yet ----
+// Every edit or deletion is written here until the server acknowledges it, so a reload, a closed tab,
+// an ended session or an outage at page load never throws it away: the next successful load merges
+// it into the server copy and saves it. Each tab replaces only its own entries.
+const PENDING = `${KEY}.pending`;
+const LEGACY_UNSAVED = `${KEY}.unsaved`; // the previous format (edits kept after a sign-out)
+
+interface PendingEntry {
+  tab: string;
+  who?: string | null; // the account that made it (null: unknown, e.g. the cloud was unreachable)
+  at?: string; // when it was last edited
+  id: string;
+  kind: "save" | "delete";
+  data?: Startup;
+  base?: Startup | null; // the copy the edit started from (null: created here)
 }
 
-function readUnsaved(): Unsaved | null {
+// Replayed later than this, an edit only fills fields nobody else changed meanwhile: on fields both
+// sides changed, the server's (newer) value stays. Older than KEEP_DAYS, it is dropped.
+const FRESH_MS = 60 * 60_000;
+const KEEP_DAYS = 30;
+
+let tabId: string | null = null;
+const thisTab = () => (tabId ??= `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
+
+function readJournal(): PendingEntry[] {
+  const out: PendingEntry[] = [];
   try {
-    const raw = localStorage.getItem(UNSAVED);
-    const u = raw ? (JSON.parse(raw) as Unsaved) : null;
-    return u && Array.isArray(u.items) && Array.isArray(u.deleted) ? u : null;
-  } catch {
-    return null;
-  }
+    const raw = localStorage.getItem(PENDING);
+    const j = raw ? JSON.parse(raw) : null;
+    if (j && Array.isArray(j.entries))
+      for (const e of j.entries as PendingEntry[])
+        if (e && typeof e.id === "string" && (e.kind === "delete" || (e.kind === "save" && e.data))) out.push(e);
+  } catch {}
+  try {
+    const raw = localStorage.getItem(LEGACY_UNSAVED);
+    const u = raw ? JSON.parse(raw) : null;
+    if (u && Array.isArray(u.items))
+      for (const it of u.items) if (it && typeof it.id === "string" && it.data) out.push({ tab: "legacy", id: it.id, kind: "save", data: it.data, base: it.base ?? null });
+    if (u && Array.isArray(u.deleted)) for (const id of u.deleted) if (typeof id === "string") out.push({ tab: "legacy", id, kind: "delete" });
+  } catch {}
+  return out;
 }
 
-function writeUnsaved(u: Unsaved | null) {
+/**
+ * Replaces this tab's entries and keeps other tabs'. `others`, when given, replaces the other tabs'
+ * entries too (after this tab took them over at load).
+ */
+function writeJournal(mine: PendingEntry[], others?: PendingEntry[]) {
   try {
-    if (u && (u.items.length || u.deleted.length)) localStorage.setItem(UNSAVED, JSON.stringify(u));
-    else localStorage.removeItem(UNSAVED);
+    if (others) localStorage.removeItem(LEGACY_UNSAVED);
+    else {
+      const raw = localStorage.getItem(PENDING);
+      const j = raw ? JSON.parse(raw) : null;
+      others = j && Array.isArray(j.entries) ? (j.entries as PendingEntry[]).filter((e) => e && e.tab !== thisTab()) : [];
+    }
+    const entries = [...others, ...mine];
+    if (entries.length) localStorage.setItem(PENDING, JSON.stringify({ v: 2, entries }));
+    else localStorage.removeItem(PENDING);
   } catch {}
 }
 
 function goToLogin() {
   window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
 }
+
+const parse = (json: string | undefined): Startup | null => (json ? (JSON.parse(json) as Startup) : null);
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [startups, setStartups] = useState<Startup[]>([]);
@@ -116,27 +156,49 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const latest = useRef<Startup[]>([]);
   latest.current = startups;
+  const backendRef = useRef<Backend>("loading");
+  backendRef.current = backend;
   const dirty = useRef(new Set<string>()); // ids to upsert
   const deleted = useRef(new Set<string>()); // ids to delete
+  const saving = useRef(new Set<string>()); // ids with a save or delete on its way (one at a time per id)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saves = useRef(0); // counts saves, so a refresh can tell its snapshot predates one
-  const saving = useRef(new Set<string>()); // companies whose save is on its way to the server
-  const restored = useRef<Set<string> | null>(null); // edits brought back from before a sign-out, not saved yet
+  const unloading = useRef(false); // the page is going away: send what is left with keepalive
+  // Work the server has not confirmed yet (also in the journal): id → the copy the edit started from.
+  const pending = useRef(new Map<string, Startup | null>());
+  const pendingDel = useRef(new Set<string>());
+  const editedAt = useRef(new Map<string, string>());
+  const who = useRef<string | null>(null); // the signed-in account, from the initial load
+  const journaling = useRef(false); // on with Supabase, also while it could not be reached at load
+  const degraded = useRef(false); // Supabase is set up but could not be reached at page load
   const flushRef = useRef<() => Promise<void>>(async () => {});
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
   const remote = backend === "supabase";
   // Server revision of each dossier, and the server copy it belongs to (the base for merges).
   const revs = useRef(new Map<string, number>());
   const bases = useRef(new Map<string, string>());
   const hasRevs = useRef(false);
   const remember = (list: Startup[], revMap: Record<string, number> | undefined) => {
-    if (!revMap) return;
-    hasRevs.current = true;
+    if (revMap) hasRevs.current = true;
     for (const d of list) {
-      if (typeof revMap[d.id] !== "number") continue;
-      revs.current.set(d.id, revMap[d.id]);
       bases.current.set(d.id, JSON.stringify(d));
+      if (revMap && typeof revMap[d.id] === "number") revs.current.set(d.id, revMap[d.id]);
     }
   };
+
+  const persist = useCallback((others?: PendingEntry[]) => {
+    if (!journaling.current) return;
+    const tab = thisTab();
+    const now = new Date().toISOString();
+    const stamp = (id: string) => ({ tab, who: who.current, at: editedAt.current.get(id) ?? now, id });
+    const entries: PendingEntry[] = [];
+    for (const [id, base] of pending.current) {
+      const data = latest.current.find((x) => x.id === id);
+      if (data) entries.push({ ...stamp(id), kind: "save", data, base });
+    }
+    for (const id of pendingDel.current) entries.push({ ...stamp(id), kind: "delete" });
+    writeJournal(entries, others);
+  }, []);
 
   // ---- initial load ----
   // Not on /login: before sign-in the API answers 401 and nothing should be written. The load starts
@@ -167,30 +229,41 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             localStorage.setItem(SYNCED, new Date().toISOString());
           } catch {}
           let list = [...server, ...onlyLocal];
-          // Edits left unsaved when the session ended: merge them into the current server copy and save.
-          const unsaved = readUnsaved();
-          if (unsaved) {
-            const ids = new Set<string>();
-            for (const u of unsaved.items) {
-              const mine = normalizeStartup(u.data);
-              const i = list.findIndex((x) => x.id === u.id);
-              if (i >= 0) {
-                const from = u.base ? normalizeStartup(u.base) : normalizeStartup(emptyStartup(u.id, mine.name));
-                list[i] = normalizeStartup(merge3(from, mine, list[i]));
-              } else list = [mine, ...list];
-              dirty.current.add(u.id);
-              ids.add(u.id);
-            }
-            for (const id of unsaved.deleted) {
-              if (!list.some((x) => x.id === id) || dirty.current.has(id)) continue;
-              list = list.filter((x) => x.id !== id);
-              deleted.current.add(id);
-              ids.add(id);
-            }
-            restored.current = ids;
-            if (!ids.size) writeUnsaved(null);
+          // Work an earlier visit left unconfirmed (closed tab, ended session, outage): merge it into
+          // the current server copy and save it. Only the same account's work is replayed; another
+          // account's stays in the journal for when that person signs in here again.
+          who.current = typeof json.you === "string" ? json.you : null;
+          const journal = readJournal();
+          const now = Date.now();
+          const age = (e: PendingEntry) => now - (Date.parse(e.at ?? "") || now);
+          // Team-password work (or work whose author is unknown) is anyone's; a person's is only theirs.
+          const mineToReplay = (e: PendingEntry) =>
+            !e.who || e.who === "team" || !who.current || e.who === who.current;
+          const replay = journal.filter((e) => mineToReplay(e) && age(e) < KEEP_DAYS * 86_400_000);
+          const keep = journal.filter((e) => !mineToReplay(e) && age(e) < KEEP_DAYS * 86_400_000);
+          for (const e of replay) {
+            if (e.kind !== "save" || !e.data) continue;
+            const mine = normalizeStartup(e.data);
+            if (mine.sample) continue;
+            const i = list.findIndex((x) => x.id === e.id);
+            if (i >= 0) {
+              const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(e.id, mine.name));
+              // Recent work wins on fields both sides changed (as when editing live); older work does not.
+              list[i] = normalizeStartup(age(e) < FRESH_MS ? merge3(from, mine, list[i]) : merge3(from, list[i], mine));
+            } else list = [mine, ...list];
+            dirty.current.add(e.id);
+            pending.current.set(e.id, server.find((x) => x.id === e.id) ?? null);
+            if (e.at) editedAt.current.set(e.id, e.at);
           }
+          for (const e of replay) {
+            if (e.kind !== "delete" || dirty.current.has(e.id) || !list.some((x) => x.id === e.id)) continue;
+            list = list.filter((x) => x.id !== e.id);
+            deleted.current.add(e.id);
+            pendingDel.current.add(e.id);
+          }
+          journaling.current = true;
           latest.current = list;
+          if (journal.length) persist(keep);
           setStartups(list);
           setBackend("supabase");
           setReady(true);
@@ -204,38 +277,61 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           return;
         }
         // Supabase configured but unreachable / table missing: keep working locally and say why.
+        // Edits made meanwhile go to the journal and are saved after the next successful load.
         setSyncError((e as Error).message);
+        degraded.current = true;
+        journaling.current = true;
       }
       setStartups(local ?? sampleStartups());
       setBackend("local");
       setReady(true);
     })();
-  }, [onLogin]);
+  }, [onLogin, persist]);
 
-  // ---- local cache (both modes) ----
+  // ---- local cache and journal ----
   useEffect(() => {
     if (!ready) return;
     try {
       const next = JSON.stringify(startups);
       if (localStorage.getItem(KEY) !== next) localStorage.setItem(KEY, next);
     } catch {}
-  }, [startups, ready]);
+    persist();
+  }, [startups, ready, persist]);
 
-  // ---- other tabs of this browser: follow their changes instead of overwriting them ----
-  // Each tab saves its own edits to the server, so a tab only adopts what another tab shows.
+  // ---- other tabs of this browser ----
+  // With Supabase the server decides: another tab's change is fetched from it, never copied from that
+  // tab's local list (which may be older, or miss what this tab has not saved yet). Without it, follow
+  // the other tab's list, keeping this tab's own unconfirmed work.
   useEffect(() => {
+    let soon: ReturnType<typeof setTimeout> | null = null;
     const onStorage = (e: StorageEvent) => {
       if (e.key !== KEY || !e.newValue) return;
+      if (backendRef.current === "supabase") {
+        soon ??= setTimeout(() => {
+          soon = null;
+          refreshRef.current();
+        }, 1000);
+        return;
+      }
       try {
         const parsed = JSON.parse(e.newValue);
         if (!Array.isArray(parsed)) return;
         const incoming: Startup[] = parsed.map(normalizeStartup);
-        // Keep this tab's own unsaved edits.
-        setStartups((all) => incoming.map((s) => (dirty.current.has(s.id) ? (all.find((x) => x.id === s.id) ?? s) : s)));
+        setStartups((all) => {
+          const mine = (id: string) => pending.current.has(id);
+          const next = incoming
+            .filter((s) => !pendingDel.current.has(s.id))
+            .map((s) => (mine(s.id) ? (all.find((x) => x.id === s.id) ?? s) : s));
+          for (const s of all) if (mine(s.id) && !next.some((x) => x.id === s.id)) next.unshift(s);
+          return next;
+        });
       } catch {}
     };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      if (soon) clearTimeout(soon);
+    };
   }, []);
 
   /** Puts a server copy into the list; this browser's unsaved edits to it are merged on top. */
@@ -250,24 +346,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
     gone = gone.filter((id) => !saving.current.has(id));
     if (!list.length && !gone.length) return;
-    setStartups((all) => {
-      let next = [...all];
+    // The copies this browser's edits started from, read now: remember() below replaces them before
+    // React runs the update.
+    const baseOf = new Map(list.map((t) => [t.id, bases.current.get(t.id)]));
+    setStartups((cur) => {
+      let next = [...cur];
       for (const theirs of list) {
         const i = next.findIndex((x) => x.id === theirs.id);
-        if (i >= 0 && dirty.current.has(theirs.id)) {
-          const base = bases.current.get(theirs.id);
-          next[i] = normalizeStartup(merge3(base ? JSON.parse(base) : theirs, next[i], theirs));
+        if (i >= 0 && pending.current.has(theirs.id)) {
+          const base = parse(baseOf.get(theirs.id)) ?? normalizeStartup(emptyStartup(theirs.id, next[i].name));
+          next[i] = normalizeStartup(merge3(base, next[i], theirs));
         } else if (i >= 0) next[i] = theirs;
-        else if (!deleted.current.has(theirs.id)) next = [theirs, ...next];
+        else if (!pendingDel.current.has(theirs.id)) next = [theirs, ...next];
       }
-      const drop = new Set(gone.filter((id) => !dirty.current.has(id)));
+      const drop = new Set(gone.filter((id) => !pending.current.has(id)));
       if (drop.size) next = next.filter((x) => !drop.has(x.id));
       latest.current = next;
       return next;
     });
     remember(list, revMap);
     for (const id of gone) {
-      if (dirty.current.has(id)) continue;
+      if (pending.current.has(id)) continue;
       revs.current.delete(id);
       bases.current.delete(id);
     }
@@ -277,23 +376,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const saveOne = useCallback(async (id: string) => {
     let s = latest.current.find((x) => x.id === id);
     for (let attempt = 0; s && attempt < 4; attempt++) {
+      if (pendingDel.current.has(id)) return; // deleted here meanwhile: do not bring it back
       const rev = revs.current.get(id);
       // Known revision: save only if unchanged since. Unknown (a company created here): create it
       // only if nobody created the same one meanwhile (e.g. Claude adding the same company).
       const cond: Record<string, string> = !hasRevs.current ? {} : rev != null ? { "If-Match": `"${rev}"` } : { "If-None-Match": "*" };
+      const body = JSON.stringify(s);
       const res = await fetch(`/api/dossiers/${encodeURIComponent(id)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json", ...cond },
-        body: JSON.stringify(s),
+        body,
         cache: "no-store",
+        keepalive: unloading.current && body.length < 60_000,
       });
       const json = await res.json().catch(() => ({}));
       if (res.status === 401 || res.status === 403) throw failure(res, json);
       if (res.ok) {
-        if (typeof json.rev === "number") {
-          revs.current.set(id, json.rev);
-          bases.current.set(id, JSON.stringify(s));
-        }
+        bases.current.set(id, body);
+        if (typeof json.rev === "number") revs.current.set(id, json.rev);
         return;
       }
       if (res.status !== 409 || !json.conflict) throw new Error(json.error ?? `HTTP ${res.status}`);
@@ -304,7 +404,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       const theirs = normalizeStartup(json.data);
       const base = bases.current.get(id);
-      const mine = latest.current.find((x) => x.id === id) ?? s;
+      const mine = latest.current.find((x) => x.id === id);
+      if (!mine) return; // deleted here meanwhile
       // Created on both sides at once: what each side filled in is kept (this browser wins ties).
       const from = base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs;
       const merged = normalizeStartup(merge3(from, mine, theirs));
@@ -318,73 +419,114 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (s) throw new Error("This company keeps changing elsewhere; your edit will be retried.");
   }, []);
 
-  // The session ended while edits were waiting: keep them for after the next sign-in.
-  const signedOut = useCallback((e: SignedOut) => {
-    const items = [...dirty.current].flatMap((id) => {
-      const data = latest.current.find((x) => x.id === id);
-      const base = bases.current.get(id);
-      return data ? [{ id, data, base: base ? (JSON.parse(base) as Startup) : null }] : [];
-    });
-    writeUnsaved({ at: new Date().toISOString(), items, deleted: [...deleted.current] });
-    if (e.status === 401) goToLogin();
+  // The session ended while edits were waiting: they stay in the journal for after the next sign-in.
+  const signedOut = useCallback(
+    (e: SignedOut) => {
+      persist();
+      if (e.status === 401) goToLogin();
+    },
+    [persist],
+  );
+
+  const schedule = useCallback(() => {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => flushRef.current(), 700);
   }, []);
 
   const flush = useCallback(async () => {
     timer.current = null;
-    const ups = [...dirty.current];
-    const dels = [...deleted.current];
-    dirty.current.clear();
-    deleted.current.clear();
+    // One save at a time per company: what changed during a save goes out after it.
+    const busy = saving.current;
+    const ups = [...dirty.current].filter((id) => !busy.has(id));
+    const dels = [...deleted.current].filter((id) => !busy.has(id));
     if (!ups.length && !dels.length) return;
+    ups.forEach((id) => {
+      dirty.current.delete(id);
+      busy.add(id);
+    });
+    dels.forEach((id) => {
+      deleted.current.delete(id);
+      busy.add(id);
+    });
     saves.current++;
-    ups.forEach((id) => saving.current.add(id));
     setSync("saving");
+    const done = new Set<string>();
+    let failed = false;
     try {
-      for (const id of ups) await saveOne(id);
+      for (const id of ups) {
+        await saveOne(id);
+        done.add(id);
+        // Confirmed. Edits made during the save start from what was just saved.
+        if (dirty.current.has(id)) pending.current.set(id, parse(bases.current.get(id)));
+        else {
+          pending.current.delete(id);
+          editedAt.current.delete(id);
+        }
+      }
       for (const id of dels) {
-        await api(`/api/dossiers/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await api(`/api/dossiers/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: unloading.current });
+        done.add(id);
         revs.current.delete(id);
         bases.current.delete(id);
+        pendingDel.current.delete(id);
+        editedAt.current.delete(id);
       }
       setSync("idle");
       setSyncError(null);
-      const r = restored.current;
-      if (r) {
-        ups.forEach((id) => r.delete(id));
-        dels.forEach((id) => r.delete(id));
-        if (!r.size) {
-          restored.current = null;
-          writeUnsaved(null);
-        }
-      }
     } catch (e) {
-      // Put them back so the next change (or focus) retries.
-      ups.forEach((id) => dirty.current.add(id));
-      dels.forEach((id) => deleted.current.add(id));
+      failed = true;
+      // Put back what did not go through, so the next change (or focus) retries.
+      for (const id of ups) if (!done.has(id) && !pendingDel.current.has(id)) dirty.current.add(id);
+      for (const id of dels) if (!done.has(id) && !dirty.current.has(id)) deleted.current.add(id);
       setSync("error");
       setSyncError((e as Error).message);
       if (e instanceof SignedOut) signedOut(e);
     } finally {
-      ups.forEach((id) => saving.current.delete(id));
+      ups.forEach((id) => busy.delete(id));
+      dels.forEach((id) => busy.delete(id));
       saves.current++;
+      persist();
+      if (!failed && (dirty.current.size || deleted.current.size) && !timer.current) schedule();
     }
-  }, [saveOne, signedOut]);
+  }, [saveOne, signedOut, persist, schedule]);
 
   flushRef.current = flush;
 
-  const schedule = useCallback(() => {
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(flush, 700);
-  }, [flush]);
-
   const markDirty = useCallback(
     (id: string) => {
-      if (!remote) return;
-      deleted.current.delete(id);
-      dirty.current.add(id);
-      schedule();
+      editedAt.current.set(id, new Date().toISOString());
+      if (remote) {
+        if (!pending.current.has(id)) pending.current.set(id, parse(bases.current.get(id)));
+        pendingDel.current.delete(id);
+        deleted.current.delete(id);
+        dirty.current.add(id);
+        schedule();
+      } else if (degraded.current) {
+        // `latest` still holds the copy from before this edit.
+        const before = latest.current.find((x) => x.id === id);
+        if (before?.sample) return;
+        if (!pending.current.has(id)) pending.current.set(id, before ?? null);
+        pendingDel.current.delete(id);
+      }
     },
     [remote, schedule],
+  );
+
+  const forget = useCallback(
+    (id: string) => {
+      editedAt.current.set(id, new Date().toISOString());
+      if (remote) {
+        dirty.current.delete(id);
+        deleted.current.add(id);
+        pending.current.delete(id);
+        pendingDel.current.add(id);
+      } else if (degraded.current) {
+        const createdHere = pending.current.has(id) && pending.current.get(id) === null;
+        pending.current.delete(id);
+        if (!createdHere) pendingDel.current.add(id);
+      }
+    },
+    [remote],
   );
 
   // ---- pick up changes made elsewhere (teammates, Claude): on focus, and every 15 s while visible ----
@@ -399,7 +541,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (hasRevs.current) {
           const { revs: server } = (await api("/api/dossiers?revs=1")) as { revs?: Record<string, number> };
           if (!server) return;
-          const changed = Object.keys(server).filter((id) => revs.current.get(id) !== server[id] && !deleted.current.has(id));
+          const changed = Object.keys(server).filter((id) => revs.current.get(id) !== server[id] && !pendingDel.current.has(id));
           const gone = [...revs.current.keys()].filter((id) => !(id in server));
           const json = changed.length ? await api(`/api/dossiers?ids=${changed.slice(0, 200).join(",")}`) : { dossiers: [], revs: {} };
           adopt((json.dossiers as unknown[]).map(normalizeStartup), json.revs ?? {}, gone);
@@ -408,15 +550,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const before = saves.current;
         const json = await api("/api/dossiers");
         if (!json.configured) return;
-        // Edited or saved during the request: this copy may be older; the next refresh picks it up.
-        if (dirty.current.size || saving.current.size || saves.current !== before) return;
-        setStartups((json.dossiers as unknown[]).map(normalizeStartup));
+        // Edited, deleted or saved during the request: this copy may be older; the next refresh picks it up.
+        if (pending.current.size || pendingDel.current.size || dirty.current.size || deleted.current.size || saving.current.size || saves.current !== before) return;
+        const list = (json.dossiers as unknown[]).map(normalizeStartup);
+        remember(list, undefined);
+        setStartups(list);
       } catch (e) {
         if (e instanceof SignedOut) signedOut(e);
       } finally {
         refreshing.current = false;
       }
     };
+    refreshRef.current = refresh;
     const onVisible = () => document.visibilityState === "visible" && refresh();
     const poll = setInterval(() => document.visibilityState === "visible" && refresh(), 15_000);
     window.addEventListener("focus", refresh);
@@ -425,26 +570,40 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       clearInterval(poll);
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", onVisible);
+      refreshRef.current = async () => {};
     };
   }, [remote, flush, adopt, signedOut]);
 
-  // Save pending changes before the page goes away.
+  // Save pending changes before the page goes away (the journal keeps them if this does not finish).
   useEffect(() => {
     const onHide = () => {
-      if (timer.current) {
-        clearTimeout(timer.current);
-        flush();
+      persist();
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = null;
+      if (dirty.current.size || deleted.current.size) {
+        unloading.current = true;
+        flushRef.current();
       }
     };
+    const onShow = () => {
+      unloading.current = false;
+    };
     window.addEventListener("pagehide", onHide);
-    return () => window.removeEventListener("pagehide", onHide);
-  }, [flush]);
+    window.addEventListener("pageshow", onShow);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("pageshow", onShow);
+    };
+  }, [persist]);
 
   const save = useCallback(
-    (s: Startup) => {
+    (s: Startup, basedOn?: Startup) => {
       setStartups((all) => {
         const prev = all.find((x) => x.id === s.id);
-        const next = withStageHistory(prev, s);
+        // Built from an older copy (e.g. a Notion sync that took a few seconds): keep what changed
+        // here meanwhile, and apply only what this save changed.
+        const mine = basedOn && prev && JSON.stringify(prev) !== JSON.stringify(basedOn) ? normalizeStartup(merge3(basedOn, s, prev)) : s;
+        const next = withStageHistory(prev, mine);
         return prev ? all.map((x) => (x.id === s.id ? next : x)) : [next, ...all];
       });
       markDirty(s.id);
@@ -461,27 +620,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const remove = useCallback(
     (id: string) => {
       setStartups((all) => all.filter((x) => x.id !== id));
-      if (remote) {
-        dirty.current.delete(id);
-        deleted.current.add(id);
-        schedule();
-      }
+      forget(id);
+      if (remote) schedule();
     },
-    [remote, schedule],
+    [remote, schedule, forget],
   );
   const removeMany = useCallback(
     (ids: string[]) => {
       const drop = new Set(ids);
       setStartups((all) => all.filter((x) => !drop.has(x.id)));
-      if (remote) {
-        ids.forEach((id) => {
-          dirty.current.delete(id);
-          deleted.current.add(id);
-        });
-        schedule();
-      }
+      ids.forEach(forget);
+      if (remote) schedule();
     },
-    [remote, schedule],
+    [remote, schedule, forget],
   );
   // Only offered in local mode: with Supabase it would wipe the team's data.
   const reset = useCallback(() => {

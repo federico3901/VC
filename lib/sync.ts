@@ -13,14 +13,18 @@ export async function fetchDeal(
   return json;
 }
 
-/** Fetch one Notion row (with page content) and merge it into the existing dossier, if any. */
+/**
+ * Fetch one Notion row (with page content) and merge it into the existing dossier, if any.
+ * `base` is the copy the result was built from: pass it to save() so changes made while the Notion
+ * page was loading are kept.
+ */
 export async function syncDeal(
   pageId: string,
   all: Startup[],
-): Promise<MergeResult & { schema: SchemaReport | null }> {
+): Promise<MergeResult & { schema: SchemaReport | null; base: Startup | undefined }> {
   const { deal, schema } = await fetchDeal(pageId);
   const existing = all.find((s) => s.notionPageId === pageId) ?? all.find((s) => s.name.toLowerCase() === deal.firm.toLowerCase()) ?? null;
-  return { ...mergeNotionDeal(existing, deal, new Set(all.map((s) => s.id))), schema: schema ?? null };
+  return { ...mergeNotionDeal(existing, deal, new Set(all.map((s) => s.id))), schema: schema ?? null, base: existing ?? undefined };
 }
 
 export function describeMerge(r: MergeResult & { schema?: SchemaReport | null }): string {

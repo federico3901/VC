@@ -31,7 +31,7 @@ export async function POST(req: Request) {
   try {
     accounts = await accountsEnabled();
   } catch (e) {
-    return NextResponse.json({ error: `Cannot reach the database: ${(e as Error).message}` }, { status: 503 });
+    return NextResponse.json({ error: `Cannot reach the database: ${(e as Error).message}`, mode: "unknown" }, { status: 503 });
   }
 
   if (accounts) {
@@ -40,7 +40,7 @@ export async function POST(req: Request) {
     const ok = (await verifyPassword(password, user?.password_hash ?? DUMMY_HASH)) && !!user && !user.disabled;
     if (!ok || !user) {
       await slow();
-      return NextResponse.json({ error: "Wrong username or password" }, { status: 401 });
+      return NextResponse.json({ error: "Wrong username or password", mode: "accounts" }, { status: 401 });
     }
     const res = NextResponse.json({ ok: true, mustChangePassword: user.must_change_password });
     res.cookies.set(SESSION_COOKIE, await userSessionToken(user.id, user.session_version), cookieOptions());
@@ -53,7 +53,7 @@ export async function POST(req: Request) {
   const ok = safeEqual(await sessionToken(password), await sessionToken(pw));
   if (!ok) {
     await slow();
-    return NextResponse.json({ error: "Wrong password" }, { status: 401 });
+    return NextResponse.json({ error: "Wrong password", mode: "shared" }, { status: 401 });
   }
   const res = NextResponse.json({ ok: true });
   res.cookies.set(SESSION_COOKIE, await sessionToken(pw), cookieOptions());

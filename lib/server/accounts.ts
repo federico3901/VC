@@ -1,6 +1,7 @@
 // Team accounts stored in Supabase (`app_users`). Admins manage members; everyone manages their profile.
 import "server-only";
 import { randomUUID } from "node:crypto";
+import { appPassword } from "@/lib/auth";
 import { pg, PgError } from "@/lib/supabase";
 import { hashPassword } from "./crypto";
 import { schemaStatus } from "./schema";
@@ -66,7 +67,7 @@ export async function listUsers(): Promise<AppUser[]> {
 }
 
 // Set once this server instance has seen accounts in use (an active admin, or a valid personal
-// sign-in). From then on a database error fails closed instead of letting the team password back in.
+// sign-in). From then on even a configuration error fails closed.
 let accountsSeen = false;
 export function noteAccountsInUse() {
   accountsSeen = true;
@@ -76,28 +77,24 @@ export function noteAccountsInUse() {
  * Accounts are "on" once at least one active admin exists. Until then (and again if every admin is
  * removed, as a recovery path) the shared team password is what signs people in.
  *
- * If the database cannot be checked: when this instance has seen accounts in use, fail closed
- * (throws, callers answer 503) so the old team password does not come back during an outage.
- * Otherwise keep the team password working, as before accounts existed: personal accounts cannot
- * sign in without the database anyway, and Notion and local editing keep working. Settings asks
- * admins to remove APP_PASSWORD from Vercel once accounts exist, which closes this for good.
+ * If the database cannot be checked the answer is unknown, and callers answer 503 (fail closed): the
+ * old team password must not come back during an outage. One exception keeps the team able to sign
+ * in while Supabase is misconfigured (wrong URL or key, before accounts were ever seen here):
+ * personal accounts cannot work then either. Settings asks admins to delete APP_PASSWORD once
+ * accounts exist, which closes that too.
  */
 export async function accountsEnabled(): Promise<boolean> {
   if (adminCache && Date.now() - adminCache.at < TTL) return adminCache.value;
   const schema = await schemaStatus();
   if (schema.error) {
-    if (accountsSeen) throw new PgError(`Cannot check accounts: ${schema.error}`, 503);
-    return false; // not cached: checked again on the next request
+    const config = schema.errorStatus === 400 || schema.errorStatus === 401 || schema.errorStatus === 403;
+    if (config && !accountsSeen && appPassword()) return false; // not cached: checked again next time
+    throw new PgError(`Cannot check accounts: ${schema.error}`, 503);
   }
   let value = false;
   if (schema.v2) {
-    try {
-      const res = await pg("app_users?role=eq.admin&disabled=eq.false&select=id&limit=1");
-      value = ((await res.json()) as unknown[]).length > 0;
-    } catch (e) {
-      if (accountsSeen) throw e;
-      return false;
-    }
+    const res = await pg("app_users?role=eq.admin&disabled=eq.false&select=id&limit=1");
+    value = ((await res.json()) as unknown[]).length > 0;
   }
   if (value) accountsSeen = true;
   adminCache = { at: Date.now(), value };
@@ -161,12 +158,26 @@ export async function updateUser(
     clearAccountCache();
     return ((await res.json()) as AppUser[])[0] ?? null;
   } catch (e) {
+    lastAdminError(e);
     if (e instanceof PgError && (e.code === "23505" || e.status === 409)) throw new PgError(`The username "${patch.username}" is already taken.`, 409);
     throw e;
   }
 }
 
 export async function deleteUser(id: string) {
-  await pg(`app_users?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", prefer: "return=minimal" });
+  try {
+    await pg(`app_users?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", prefer: "return=minimal" });
+  } catch (e) {
+    lastAdminError(e);
+    throw e;
+  }
   clearAccountCache();
+}
+
+/** The database refused to remove the last active admin (supabase/schema.sql, app_users_keep_admin). */
+function lastAdminError(e: unknown) {
+  if (e instanceof PgError && e.code === "P0001" && /last active admin/.test(e.message)) {
+    clearAccountCache();
+    throw new PgError("This is the last active admin. Make someone else admin first.", 409);
+  }
 }

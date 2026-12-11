@@ -114,7 +114,7 @@ export default function DossierPage() {
     setSyncing(true);
     try {
       const r = await syncDeal(s.notionPageId, startups);
-      save({ ...r.startup, id: s.id });
+      save({ ...r.startup, id: s.id }, r.base);
       setToast(describeMerge(r));
     } catch (e) {
       setToast(`Sync failed: ${(e as Error).message}`);

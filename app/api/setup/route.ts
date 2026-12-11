@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { accountsEnabled, createUser, passwordProblem, publicUser } from "@/lib/server/accounts";
+import { accountsEnabled, activeAdminCount, clearAccountCache, createUser, passwordProblem, publicUser } from "@/lib/server/accounts";
 import { logEvent } from "@/lib/server/audit";
 import { errorResponse, readJson, setUserCookie } from "@/lib/server/http";
 import { schemaStatus } from "@/lib/server/schema";
@@ -18,7 +18,13 @@ export async function POST(req: Request) {
   const schema = await schemaStatus(true);
   if (schema.error) return NextResponse.json({ error: `Cannot reach the database: ${schema.error}` }, { status: 503 });
   if (!schema.v2) return NextResponse.json({ error: "Run the setup SQL in Supabase first.", missing: schema.missing }, { status: 409 });
-  if (await accountsEnabled()) return NextResponse.json({ error: "Accounts are already set up." }, { status: 409 });
+  try {
+    // Fresh and strict: any doubt means no new admin.
+    clearAccountCache();
+    if ((await accountsEnabled()) || (await activeAdminCount()) > 0) return NextResponse.json({ error: "Accounts are already set up." }, { status: 409 });
+  } catch (e) {
+    return NextResponse.json({ error: `Cannot reach the database: ${(e as Error).message}` }, { status: 503 });
+  }
 
   const body = await readJson<{ username: string; displayName: string; email: string; password: string }>(req);
   const problem = passwordProblem(body.password);

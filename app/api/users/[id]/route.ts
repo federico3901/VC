@@ -71,8 +71,8 @@ export async function DELETE(req: Request, { params }: Ctx) {
     if (!target) return NextResponse.json({ error: "Account not found" }, { status: 404 });
     if (target.role === "admin" && !target.disabled && (await activeAdminCount()) <= 1)
       return NextResponse.json({ error: "This is the last active admin." }, { status: 409 });
-    await revokeUserConnections(id);
     await deleteUser(id);
+    await revokeUserConnections(id);
     await logEvent({ ...actorOf(s), via: "", action: "user.delete", summary: `Removed @${target.username}` });
     return NextResponse.json({ ok: true });
   } catch (e) {

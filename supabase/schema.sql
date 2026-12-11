@@ -50,6 +50,30 @@ create table if not exists public.app_users (
   updated_at           timestamptz not null default now()
 );
 
+-- Never leave the team without an active admin. The app checks this too; the database also covers
+-- two admins acting at the same moment. Only enforced for the app's own key: from the Supabase
+-- dashboard you can still disable or delete admin rows to get back in (README → Locked out?).
+create or replace function public.app_users_keep_admin() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if current_user <> 'service_role' then
+    return coalesce(new, old);
+  end if;
+  if old.role = 'admin' and not old.disabled
+     and (tg_op = 'DELETE' or new.role <> 'admin' or new.disabled) then
+    perform pg_advisory_xact_lock(hashtext('public.app_users admins'));
+    if not exists (select 1 from public.app_users
+                   where role = 'admin' and not disabled and id <> old.id) then
+      raise exception 'last active admin' using hint = 'Make someone else admin first.';
+    end if;
+  end if;
+  return coalesce(new, old);
+end
+$$;
+drop trigger if exists app_users_keep_admin on public.app_users;
+create trigger app_users_keep_admin before update or delete on public.app_users
+  for each row execute function public.app_users_keep_admin();
+
 -- App settings edited from Settings (e.g. the Notion connection; secrets are stored encrypted).
 create table if not exists public.app_settings (
   key        text primary key,

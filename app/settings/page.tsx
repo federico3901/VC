@@ -247,7 +247,7 @@ function ProfileTab({ me, reload, first, next }: { me: Me; reload: () => Promise
         </form>
       </Card>
 
-      <Card title="Password" sub="At least 10 characters. Changing it signs you out on your other devices.">
+      <Card title="Password" sub="At least 10 characters. Changing it signs you out on your other devices; AI apps stay connected.">
         <form
           className="settings-form"
           onSubmit={(e) => {
@@ -285,17 +285,18 @@ function ProfileTab({ me, reload, first, next }: { me: Me; reload: () => Promise
         </form>
       </Card>
 
-      <Card title="Devices" sub="Signed in somewhere you no longer use? Sign out everywhere except this browser.">
+      <Card title="Devices" sub="Signed in somewhere you no longer use, or think someone else got in? Sign out everywhere except this browser and disconnect your AI apps (Claude asks you to connect again).">
         <div>
           <button
             className="btn"
             disabled={devices.busy}
-            onClick={() =>
+            onClick={() => {
+              if (!confirm("Sign out all your other devices and disconnect your AI apps?")) return;
               devices.run(async () => {
                 await send("/api/me/sessions", "DELETE");
-                return "Other devices are signed out.";
-              })
-            }
+                return "Other devices are signed out and your AI apps are disconnected.";
+              });
+            }}
           >
             Sign out other devices
           </button>
@@ -454,8 +455,9 @@ function Members({ me }: { me: Me }) {
     <div className="stack-v" style={{ gap: 16 }}>
       {me.isAdmin && me.teamPasswordSet && (
         <div className="callout">
-          <strong>The old team password no longer signs anyone in.</strong> To retire it completely, delete <code>APP_PASSWORD</code> in Vercel
-          (Project → Settings → Environment Variables) and redeploy. Saved data is not affected.
+          <strong>The old team password no longer signs anyone in.</strong> To retire it for good (it would still work if the database
+          settings in Vercel became wrong), delete <code>APP_PASSWORD</code> in Vercel (Project → Settings → Environment Variables) and
+          redeploy. Saved data is not affected.
         </div>
       )}
       <Card title="Team" sub={me.isAdmin ? "Everyone who can sign in. Admins manage the team and the app's connections." : "Everyone who can sign in. Ask an admin to make changes."}>
