@@ -2,13 +2,16 @@
 
 // Dossier store.
 // - With Supabase configured (see README) dossiers live in the shared `dossiers` table: each change is
-//   saved to the server, and the list is refreshed when the window regains focus, so the whole team
-//   sees the same data. The browser keeps a local copy as a cache.
+//   saved to the server, and changes made elsewhere (teammates, Claude) are picked up when the window
+//   regains focus and every few seconds while it is visible. Saves carry the revision they started
+//   from: if someone saved in between, both changes are merged (lib/merge.ts) instead of one
+//   silently overwriting the other. The browser keeps a local copy as a cache.
 // - Without Supabase everything stays in this browser's localStorage, as before.
 // In both modes, tabs of the same browser follow each other's changes instead of overwriting them.
 import { usePathname } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { normalizeStartup } from "./model";
+import { merge3 } from "./merge";
+import { emptyStartup, normalizeStartup } from "./model";
 import { withStageHistory } from "./process";
 import { sampleStartups } from "./sample";
 import type { Startup } from "./types";
@@ -73,7 +76,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const dirty = useRef(new Set<string>()); // ids to upsert
   const deleted = useRef(new Set<string>()); // ids to delete
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saves = useRef(0); // counts saves, so a refresh can tell its snapshot predates one
+  const saving = useRef(new Set<string>()); // companies whose save is on its way to the server
   const remote = backend === "supabase";
+  // Server revision of each dossier, and the server copy it belongs to (the base for merges).
+  const revs = useRef(new Map<string, number>());
+  const bases = useRef(new Map<string, string>());
+  const hasRevs = useRef(false);
+  const remember = (list: Startup[], revMap: Record<string, number> | undefined) => {
+    if (!revMap) return;
+    hasRevs.current = true;
+    for (const d of list) {
+      if (typeof revMap[d.id] !== "number") continue;
+      revs.current.set(d.id, revMap[d.id]);
+      bases.current.set(d.id, JSON.stringify(d));
+    }
+  };
 
   // ---- initial load ----
   // Not on /login: before sign-in the API answers 401 and nothing should be written. The load starts
@@ -89,6 +107,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const json = await api("/api/dossiers");
         if (json.configured) {
           const server: Startup[] = (json.dossiers as unknown[]).map(normalizeStartup);
+          remember(server, json.revs);
           const ids = new Set(server.map((s) => s.id));
           // The first time a browser connects, what it had saved locally is uploaded (sample companies
           // excluded), so nothing is left behind. After that the server is the source of truth: a
@@ -127,10 +146,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [startups, ready]);
 
   // ---- other tabs of this browser: follow their changes instead of overwriting them ----
-  // With Supabase on, dossiers another tab added or changed are uploaded too: that tab may be an
-  // older version of the app that only saves in the browser.
-  const remoteRef = useRef(false);
-  remoteRef.current = backend === "supabase";
+  // Each tab saves its own edits to the server, so a tab only adopts what another tab shows.
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key !== KEY || !e.newValue) return;
@@ -138,19 +154,93 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const parsed = JSON.parse(e.newValue);
         if (!Array.isArray(parsed)) return;
         const incoming: Startup[] = parsed.map(normalizeStartup);
-        if (remoteRef.current) {
-          const before = new Map(latest.current.map((s) => [s.id, JSON.stringify(s)]));
-          for (const s of incoming) if (before.get(s.id) !== JSON.stringify(s)) dirty.current.add(s.id);
-          if (dirty.current.size) scheduleRef.current();
-        }
-        setStartups(incoming);
+        // Keep this tab's own unsaved edits.
+        setStartups((all) => incoming.map((s) => (dirty.current.has(s.id) ? (all.find((x) => x.id === s.id) ?? s) : s)));
       } catch {}
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
+  /** Puts a server copy into the list; this browser's unsaved edits to it are merged on top. */
+  const adopt = useCallback((all: Startup[], revMap: Record<string, number>, gone: string[] = []) => {
+    // A copy read before this browser's own save finished is older than what it has: ignore it.
+    // A company being saved right now is left alone: if someone else changed it, that save gets a
+    // conflict and merges both versions itself.
+    const list = all.filter((s) => {
+      if (saving.current.has(s.id)) return false;
+      const known = revs.current.get(s.id);
+      return !(known != null && revMap[s.id] != null && revMap[s.id] < known);
+    });
+    gone = gone.filter((id) => !saving.current.has(id));
+    if (!list.length && !gone.length) return;
+    setStartups((all) => {
+      let next = [...all];
+      for (const theirs of list) {
+        const i = next.findIndex((x) => x.id === theirs.id);
+        if (i >= 0 && dirty.current.has(theirs.id)) {
+          const base = bases.current.get(theirs.id);
+          next[i] = normalizeStartup(merge3(base ? JSON.parse(base) : theirs, next[i], theirs));
+        } else if (i >= 0) next[i] = theirs;
+        else if (!deleted.current.has(theirs.id)) next = [theirs, ...next];
+      }
+      const drop = new Set(gone.filter((id) => !dirty.current.has(id)));
+      if (drop.size) next = next.filter((x) => !drop.has(x.id));
+      latest.current = next;
+      return next;
+    });
+    remember(list, revMap);
+    for (const id of gone) {
+      if (dirty.current.has(id)) continue;
+      revs.current.delete(id);
+      bases.current.delete(id);
+    }
+  }, []);
+
   // ---- push changes to Supabase (debounced, per dossier) ----
+  const saveOne = useCallback(async (id: string) => {
+    let s = latest.current.find((x) => x.id === id);
+    for (let attempt = 0; s && attempt < 4; attempt++) {
+      const rev = revs.current.get(id);
+      // Known revision: save only if unchanged since. Unknown (a company created here): create it
+      // only if nobody created the same one meanwhile (e.g. Claude adding the same company).
+      const cond: Record<string, string> = !hasRevs.current ? {} : rev != null ? { "If-Match": `"${rev}"` } : { "If-None-Match": "*" };
+      const res = await fetch(`/api/dossiers/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", ...cond },
+        body: JSON.stringify(s),
+        cache: "no-store",
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (typeof json.rev === "number") {
+          revs.current.set(id, json.rev);
+          bases.current.set(id, JSON.stringify(s));
+        }
+        return;
+      }
+      if (res.status !== 409 || !json.conflict) throw new Error(json.error ?? `HTTP ${res.status}`);
+      // Someone saved this company meanwhile: merge their version with this browser's edits, retry.
+      if (!json.data) {
+        revs.current.delete(id);
+        continue;
+      }
+      const theirs = normalizeStartup(json.data);
+      const base = bases.current.get(id);
+      const mine = latest.current.find((x) => x.id === id) ?? s;
+      // Created on both sides at once: what each side filled in is kept (this browser wins ties).
+      const from = base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs;
+      const merged = normalizeStartup(merge3(from, mine, theirs));
+      revs.current.set(id, json.rev);
+      bases.current.set(id, JSON.stringify(theirs));
+      latest.current = latest.current.map((x) => (x.id === id ? merged : x));
+      setStartups((all) => all.map((x) => (x.id === id ? merged : x)));
+      if (JSON.stringify(merged) === JSON.stringify(theirs)) return; // nothing of ours left to save
+      s = merged;
+    }
+    if (s) throw new Error("This company keeps changing elsewhere; your edit will be retried.");
+  }, []);
+
   const flush = useCallback(async () => {
     timer.current = null;
     const ups = [...dirty.current];
@@ -158,13 +248,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     dirty.current.clear();
     deleted.current.clear();
     if (!ups.length && !dels.length) return;
+    saves.current++;
+    ups.forEach((id) => saving.current.add(id));
     setSync("saving");
     try {
-      for (const id of ups) {
-        const s = latest.current.find((x) => x.id === id);
-        if (s) await api(`/api/dossiers/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(s) });
+      for (const id of ups) await saveOne(id);
+      for (const id of dels) {
+        await api(`/api/dossiers/${encodeURIComponent(id)}`, { method: "DELETE" });
+        revs.current.delete(id);
+        bases.current.delete(id);
       }
-      for (const id of dels) await api(`/api/dossiers/${encodeURIComponent(id)}`, { method: "DELETE" });
       setSync("idle");
       setSyncError(null);
     } catch (e) {
@@ -173,15 +266,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       dels.forEach((id) => deleted.current.add(id));
       setSync("error");
       setSyncError((e as Error).message);
+    } finally {
+      ups.forEach((id) => saving.current.delete(id));
+      saves.current++;
     }
-  }, []);
+  }, [saveOne]);
 
   const schedule = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(flush, 700);
   }, [flush]);
-  const scheduleRef = useRef(schedule);
-  scheduleRef.current = schedule;
 
   const markDirty = useCallback(
     (id: string) => {
@@ -193,25 +287,45 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [remote, schedule],
   );
 
-  // ---- pick up colleagues' changes when the window regains focus ----
+  // ---- pick up changes made elsewhere (teammates, Claude): on focus, and every 15 s while visible ----
+  const refreshing = useRef(false);
   useEffect(() => {
     if (!remote) return;
     const refresh = async () => {
-      if (dirty.current.size || deleted.current.size) return flush();
+      if (refreshing.current) return;
+      refreshing.current = true;
       try {
+        if (dirty.current.size || deleted.current.size) await flush();
+        if (hasRevs.current) {
+          const { revs: server } = (await api("/api/dossiers?revs=1")) as { revs?: Record<string, number> };
+          if (!server) return;
+          const changed = Object.keys(server).filter((id) => revs.current.get(id) !== server[id] && !deleted.current.has(id));
+          const gone = [...revs.current.keys()].filter((id) => !(id in server));
+          const json = changed.length ? await api(`/api/dossiers?ids=${changed.slice(0, 200).join(",")}`) : { dossiers: [], revs: {} };
+          adopt((json.dossiers as unknown[]).map(normalizeStartup), json.revs ?? {}, gone);
+          return;
+        }
+        const before = saves.current;
         const json = await api("/api/dossiers");
         if (!json.configured) return;
+        // Edited or saved during the request: this copy may be older; the next refresh picks it up.
+        if (dirty.current.size || saving.current.size || saves.current !== before) return;
         setStartups((json.dossiers as unknown[]).map(normalizeStartup));
-      } catch {}
+      } catch {
+      } finally {
+        refreshing.current = false;
+      }
     };
     const onVisible = () => document.visibilityState === "visible" && refresh();
+    const poll = setInterval(() => document.visibilityState === "visible" && refresh(), 15_000);
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      clearInterval(poll);
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [remote, flush]);
+  }, [remote, flush, adopt]);
 
   // Save pending changes before the page goes away.
   useEffect(() => {

@@ -116,7 +116,9 @@ export function Field({
           onBlur={(e) => {
             const tags = e.target.value.split(",").map((x) => x.trim()).filter(Boolean);
             // Sectors use the library spelling ("saas" → "SaaS") so groups, templates and medians line up.
-            set(path, path === "sectors" ? [...new Set(tags.map(canonicalSector))] : tags);
+            const next = path === "sectors" ? [...new Set(tags.map(canonicalSector))] : tags;
+            // Leaving the field without changing it must not re-save (or re-tag) the value.
+            if (JSON.stringify(next) !== JSON.stringify(v ?? [])) set(path, next);
           }}
         />
       );
@@ -286,7 +288,10 @@ export function StringList({ path, kind, empty }: { path: string; kind: "good" |
         className="textarea"
         defaultValue={items.join("\n")}
         placeholder="One item per line"
-        onBlur={(e) => set(path, e.target.value.split("\n").map((x) => x.trim()).filter(Boolean))}
+        onBlur={(e) => {
+          const next = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean);
+          if (JSON.stringify(next) !== JSON.stringify(items)) set(path, next);
+        }}
       />
     );
   if (!items.length) return <div className="field-value empty">{empty}</div>;

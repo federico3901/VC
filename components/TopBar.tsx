@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useMe } from "@/lib/me";
 import { useStore } from "@/lib/store";
 
 export function BrandMark() {
@@ -21,10 +22,34 @@ const LINKS = [
   { href: "/import", label: "Notion sync" },
 ];
 
+function initials(name?: string) {
+  if (!name) return "·";
+  const parts = name.trim().split(/\s+/);
+  return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? parts[parts.length - 1][0] : "")).toUpperCase() || "·";
+}
+
 export function TopBar() {
   const path = usePathname();
   const [theme, setTheme] = useState<"dark" | "light">("light");
   const [showSync, setShowSync] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const { me } = useMe();
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  // Close the account menu on an outside click or Escape.
+  useEffect(() => {
+    if (!menu) return;
+    const close = (e: MouseEvent | KeyboardEvent) => {
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !menuRef.current?.contains(e.target as Node)) setMenu(false);
+    };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", close);
+    };
+  }, [menu]);
+  useEffect(() => setMenu(false), [path]);
 
   useEffect(() => {
     setTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
@@ -40,7 +65,7 @@ export function TopBar() {
   }
 
   const active = (href: string) => (href === "/" ? path === "/" : path.startsWith(href));
-  const onLogin = path === "/login";
+  const onLogin = path === "/login" || path.startsWith("/oauth/");
   const { backend, sync, syncError } = useStore();
   const syncLabel =
     backend === "supabase"
@@ -99,9 +124,24 @@ export function TopBar() {
         </div>
       )}
       {!onLogin && (
-        <button className="btn ghost small" onClick={logout}>
-          Log out
-        </button>
+        <div ref={menuRef} style={{ position: "relative" }}>
+          <button className="user-btn" onClick={() => setMenu((v) => !v)} aria-expanded={menu} aria-haspopup="menu" aria-label="Account and settings">
+            <span className="avatar" aria-hidden>{initials(me?.name)}</span>
+          </button>
+          {menu && (
+            <div className="sync-pop user-pop" role="menu">
+              <div className="user-pop-head">
+                <strong>{me?.name ?? "…"}</strong>
+                <span className="muted">{me?.user ? `@${me.user.username} · ${me.user.role === "admin" ? "Admin" : "Member"}` : "Signed in with the team password"}</span>
+              </div>
+              <Link role="menuitem" href="/settings?tab=profile">Profile</Link>
+              <Link role="menuitem" href="/settings?tab=team">Team</Link>
+              <Link role="menuitem" href="/settings?tab=connections">Connections</Link>
+              <Link role="menuitem" href="/settings?tab=activity">Activity</Link>
+              <button role="menuitem" onClick={logout}>Log out</button>
+            </div>
+          )}
+        </div>
       )}
       <button className="icon-btn" onClick={toggle} aria-label="Toggle theme" title="Toggle theme">
         {theme === "dark" ? (

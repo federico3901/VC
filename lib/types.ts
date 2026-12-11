@@ -27,6 +27,7 @@ export interface Provenance {
   source: Source;
   confidence: Confidence;
   at: string; // ISO date
+  by?: string; // set when an AI connection wrote the value, e.g. "Claude for Federico"
 }
 
 export interface Person {

@@ -132,18 +132,63 @@ optional next step (one API call per document). Everything above works without i
    - `APP_PASSWORD`: the team password
 3. **Deploy**. Every push to the branch redeploys automatically.
 
-### Password protection
+### Sign-in and accounts
 
-The whole app (pages and `/api/*`) sits behind a shared team password (`APP_PASSWORD`). After
-signing in, a session cookie keeps you logged in for 30 days. Changing the password logs everyone out.
+At first the whole app (pages and `/api/*`) sits behind a shared team password (`APP_PASSWORD`).
 In production the app refuses to serve anything if `APP_PASSWORD` is missing; in local development it stays open.
+
+With Supabase you can switch to **one account per person** (Settings → Team):
+
+1. Settings → Team shows the setup SQL (the same as [`supabase/schema.sql`](supabase/schema.sql)): run it once in
+   Supabase → SQL Editor. It only adds tables and a revision column; saved companies are not touched,
+   and running it again is harmless.
+2. Create your admin account. From then on everyone signs in with a username and password and the
+   team password stops working.
+3. Add members: each gets a temporary password to change at first sign-in. Admins can reset
+   passwords, disable or remove accounts.
+
+Passwords are stored as scrypt hashes. Sessions last 30 days; changing your password signs you out
+on other devices. **Locked out?** In Supabase → Table Editor → `app_users`, set `disabled` to true on
+the admin rows (or delete them): the app goes back to the team password.
+
+Optional environment variables: `AUTH_SECRET` (signs sessions and encrypts saved secrets; defaults
+to the Supabase secret key) and `APP_URL` (the public address, e.g. `https://vc-five-puce.vercel.app`,
+if the app sits behind another domain).
+
+## Claude and other AI (connector)
+
+Topline Intake is also a remote **MCP server** at `https://<your-app>/api/mcp`, with OAuth sign-in, so
+Claude (web, desktop and mobile) can read and update the dossiers as the person who connected it.
+
+1. Personal accounts must be set up (above).
+2. In Claude: **Settings → Connectors → Add custom connector**, name *Topline Intake*, URL
+   `https://<your-app>/api/mcp`. On Team/Enterprise plans an Owner adds it once in Organization
+   settings → Connectors; then each person clicks **Connect**.
+3. Claude opens the app: sign in and choose **Read only** or **Read and change**. Change or revoke it
+   anytime in Settings → Connections.
+
+Tools: `list_companies`, `get_company`, `get_key_metrics`, `compare_companies`, `list_metric_library`,
+`pipeline_overview`, `get_change_history`; with *Read and change* also `update_company_fields`,
+`set_key_metric`, `add_note`, `set_status`, `create_company`. Nothing can be deleted. Every AI change
+is logged (Settings → Activity) with the person and the app, and the changed fields show an *AI* tag.
+Saves carry a revision number, so changes made at the same time by Claude, a teammate or another tab
+are merged instead of overwritten.
+
+[`claude-plugin/`](claude-plugin) packages the same connector with a skill that tells Claude how to
+work on the dossiers (sources, units, confirm before writing). In Claude Code:
+`/plugin marketplace add federico3901/VC` then `/plugin install topline-intake@topline`; on claude.ai an
+organization Owner can upload it as an organization plugin.
+
+### Notion from Settings
+
+Admins can change the Notion token and Deal Flow database in Settings → Connections (test before
+saving). The token is stored encrypted in Supabase and takes precedence over `NOTION_TOKEN` /
+`NOTION_DEALFLOW_DB`, which remain the fallback.
 
 ## Next steps
 
-- Shared database (Supabase/Postgres) instead of localStorage, so the whole team sees the same dossiers. Only `lib/store.tsx` changes.
 - Write-back to Notion (status, score, last contact).
 - Optional AI extraction from decks and transcripts.
-- Login for the team.
 
 ## Structure
 
@@ -154,6 +199,9 @@ app/
   companies/[id]/page.tsx  Dossier (all sections)
   import/page.tsx          Notion sync
   api/notion/deals/        Server routes that read the Deal Flow DB
+  api/mcp/                 MCP server for Claude (tools in lib/mcp/server.ts)
+  oauth/, .well-known/     OAuth sign-in for AI connectors
+  settings/page.tsx        Settings: profile, team, connections, activity
 components/                Charts, dossier field/list editors, UI bits
 lib/
   types.ts                 Data model
@@ -161,5 +209,8 @@ lib/
   notion.ts                Notion API client (server only)
   notion-map.ts            Notion row → dossier merge
   sample.ts                Fictional sample companies
-  store.tsx                Client store (localStorage)
+  store.tsx                Client store (Supabase via /api/dossiers, else localStorage)
+  merge.ts                 Three-way merge of concurrent edits
+  server/                  Accounts, sessions, OAuth, audit log, settings (server only)
+claude-plugin/             Optional Claude plugin: connector + skill
 ```

@@ -1,14 +1,17 @@
 import { NextResponse } from "next/server";
+import { requireSession } from "@/lib/server/session";
 import { checkSchema, getDeal, notionConfig } from "@/lib/notion";
 import { DEMO_DEALS, demoSchemaReport } from "@/lib/notion-demo";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+  const session = await requireSession();
+  if (session instanceof NextResponse) return session;
   const { id } = await params;
   let cfg;
   try {
-    cfg = notionConfig();
+    cfg = await notionConfig();
   } catch (e) {
     return NextResponse.json({ configured: true, error: (e as Error).message }, { status: 500 });
   }

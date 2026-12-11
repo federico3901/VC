@@ -37,9 +37,13 @@ const SOURCE_LABEL: Record<Provenance["source"], string> = {
 export function ProvTag({ p }: { p?: Provenance }) {
   if (!p) return null;
   return (
-    <span className={`prov ${p.confidence}`} title={`${SOURCE_LABEL[p.source]} · ${p.confidence} · ${date(p.at)}`}>
+    <span
+      className={`prov ${p.confidence}`}
+      title={`${SOURCE_LABEL[p.source] ?? p.source} · ${p.confidence} · ${date(p.at)}${p.by ? ` · written by ${p.by}` : ""}`}
+    >
       <span className="dot" style={{ width: 5, height: 5 }} />
-      {SOURCE_LABEL[p.source]}
+      {SOURCE_LABEL[p.source] ?? p.source}
+      {p.by && <span className="prov-ai">AI</span>}
     </span>
   );
 }

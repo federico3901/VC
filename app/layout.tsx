@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { TopBar } from "@/components/TopBar";
+import { MeProvider } from "@/lib/me";
 import { StoreProvider } from "@/lib/store";
 import "./globals.css";
 
@@ -24,10 +25,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
       </head>
       <body>
-        <StoreProvider>
-          <TopBar />
-          {children}
-        </StoreProvider>
+        <MeProvider>
+          <StoreProvider>
+            <TopBar />
+            {children}
+          </StoreProvider>
+        </MeProvider>
       </body>
     </html>
   );

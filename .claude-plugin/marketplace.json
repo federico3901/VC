@@ -1,0 +1,11 @@
+{
+  "name": "topline",
+  "owner": { "name": "Topline Ventures" },
+  "plugins": [
+    {
+      "name": "topline-intake",
+      "source": "./claude-plugin",
+      "description": "Topline Intake connector plus guidance for working on deal dossiers."
+    }
+  ]
+}

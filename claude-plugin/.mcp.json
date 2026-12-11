@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "topline-intake": {
+      "type": "http",
+      "url": "https://vc-five-puce.vercel.app/api/mcp"
+    }
+  }
+}

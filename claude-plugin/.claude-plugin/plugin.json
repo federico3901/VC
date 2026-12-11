@@ -1,0 +1,6 @@
+{
+  "name": "topline-intake",
+  "version": "1.0.0",
+  "description": "Work on Topline Ventures' deal dossiers (Topline Intake) from Claude: read companies, key metrics and the pipeline, compare companies, and, with permission, update fields, metrics, notes and status.",
+  "author": { "name": "Topline Ventures" }
+}

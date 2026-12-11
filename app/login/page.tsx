@@ -1,14 +1,25 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { BrandMark } from "@/components/TopBar";
+import { safeNext } from "@/lib/me";
 
 function Login() {
   const params = useSearchParams();
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // "accounts" once personal accounts are set up; "shared" = the team password.
+  const [mode, setMode] = useState<"accounts" | "shared" | null>(null);
+  useEffect(() => {
+    fetch("/api/login", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((j) => setMode(j.mode === "accounts" ? "accounts" : "shared"))
+      .catch(() => setMode("shared"));
+  }, []);
+  const accounts = mode === "accounts";
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -17,12 +28,13 @@ function Login() {
     const res = await fetch("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify(accounts ? { username, password } : { password }),
     });
     if (res.ok) {
-      const next = params.get("next") ?? "/";
-      // Only follow same-site paths.
-      window.location.href = next.startsWith("/") && !next.startsWith("//") ? next : "/";
+      const json = await res.json().catch(() => ({}));
+      // Only follow same-site paths. A temporary password has to be changed first.
+      const safe = safeNext(params.get("next"));
+      window.location.href = json.mustChangePassword ? `/settings?tab=profile&first=1&next=${encodeURIComponent(safe)}` : safe;
       return;
     }
     const json = await res.json().catch(() => ({}));
@@ -39,12 +51,27 @@ function Login() {
         </div>
         <div>
           <h1 className="display" style={{ fontSize: 26 }}>Sign in</h1>
-          <p className="muted" style={{ margin: "4px 0 0" }}>Enter the team password to continue.</p>
+          <p className="muted" style={{ margin: "4px 0 0" }}>
+            {accounts ? "Sign in with your username and password." : "Enter the team password to continue."}
+          </p>
         </div>
+        {accounts && (
+          <input
+            className="input"
+            autoFocus
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+            placeholder="Username"
+            aria-label="Username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+          />
+        )}
         <input
           className="input"
           type="password"
-          autoFocus
+          autoFocus={!accounts}
           autoComplete="current-password"
           placeholder="Password"
           aria-label="Password"
@@ -52,7 +79,7 @@ function Login() {
           onChange={(e) => setPassword(e.target.value)}
         />
         {error && <div style={{ color: "var(--crit)", fontSize: 13 }}>{error}</div>}
-        <button className="btn primary" type="submit" disabled={busy || !password} style={{ justifyContent: "center" }}>
+        <button className="btn primary" type="submit" disabled={busy || !mode || !password || (accounts && !username)} style={{ justifyContent: "center" }}>
           {busy ? "Checking…" : "Continue"}
         </button>
       </form>

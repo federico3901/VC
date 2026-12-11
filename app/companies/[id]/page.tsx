@@ -11,6 +11,7 @@ import { ProcessControls, ProcessStrip } from "@/components/process";
 import { DossierProvider, Field, ListEditor, Section, StringList, useDossier, useEditing } from "@/components/dossier";
 import { completeness, ddProgress, emptyProduct, postMoney, setPath, TRACKED_FIELDS, weightedScore } from "@/lib/model";
 import { date, money, pct, today } from "@/lib/format";
+import { useMe } from "@/lib/me";
 import { useStore } from "@/lib/store";
 import { describeMerge, syncDeal } from "@/lib/sync";
 import {
@@ -903,8 +904,14 @@ const QUICK: { path: string; label: string; money?: boolean }[] = [
 function Notes({ onToast }: { onToast: (m: string) => void }) {
   const { s } = useDossier();
   const { update } = useStore();
+  const { me } = useMe();
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ date: today(), kind: "Call" as NoteEntry["kind"], title: "", author: s.owner, body: "", lead: "" });
+  const [form, setForm] = useState({ date: today(), kind: "Call" as NoteEntry["kind"], title: "", author: me?.kind === "user" ? me.name : s.owner, body: "", lead: "" });
+  // Notes default to the signed-in person once their account has loaded.
+  const meName = me?.kind === "user" ? me.name : null;
+  useEffect(() => {
+    if (meName) setForm((f) => (!f.author || f.author === s.owner ? { ...f, author: meName } : f));
+  }, [meName, s.owner]);
   const [facts, setFacts] = useState<Record<string, string>>({});
   const comp = completeness(s);
 

@@ -1,0 +1,25 @@
+import { NextResponse } from "next/server";
+import { getUser, updateUser } from "@/lib/server/accounts";
+import { actorOf, logEvent } from "@/lib/server/audit";
+import { errorResponse, setUserCookie } from "@/lib/server/http";
+import { requireSession, sameOrigin } from "@/lib/server/session";
+
+export const dynamic = "force-dynamic";
+
+// DELETE: sign out every other device (this browser stays signed in).
+export async function DELETE(req: Request) {
+  if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
+  const s = await requireSession({ allowPending: true });
+  if (s instanceof NextResponse) return s;
+  if (s.kind !== "user") return NextResponse.json({ error: "Only for personal accounts." }, { status: 400 });
+  try {
+    const fresh = await getUser(s.user.id, true);
+    if (!fresh) return NextResponse.json({ error: "Account not found" }, { status: 404 });
+    const user = await updateUser(s.user.id, { session_version: fresh.session_version + 1 }, { ifSessionVersion: fresh.session_version });
+    if (!user) return NextResponse.json({ error: "Your account changed meanwhile. Try again." }, { status: 409 });
+    await logEvent({ ...actorOf(s), via: "", action: "sessions.revoke", summary: "Signed out their other devices" });
+    return setUserCookie(NextResponse.json({ ok: true }), user.id, user.session_version);
+  } catch (e) {
+    return errorResponse(e);
+  }
+}

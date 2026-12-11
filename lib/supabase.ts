@@ -1,5 +1,5 @@
-// Server-only access to the Supabase `dossiers` table through its REST API (PostgREST).
-// The secret key never reaches the browser; every request already passed the team password.
+// Server-only access to Supabase through its REST API (PostgREST): the `dossiers` table and the
+// generic `pg()` helper the other tables use. The secret key never reaches the browser.
 import "server-only";
 
 /**
@@ -34,6 +34,21 @@ export function supabaseConfig() {
   return rawUrl?.trim() && key ? { url: normalizeSupabaseUrl(rawUrl), key } : null;
 }
 
+/** Links to the Supabase project (no keys): shown in Settings → Connections. */
+export function supabaseInfo() {
+  const cfg = supabaseConfig();
+  if (!cfg) return { configured: false as const };
+  const ref = cfg.url.match(/^https:\/\/([a-z0-9-]+)\.supabase\.(co|in)$/i)?.[1] ?? null;
+  return {
+    configured: true as const,
+    url: cfg.url,
+    ref,
+    dashboardUrl: ref ? `https://supabase.com/dashboard/project/${ref}` : null,
+    sqlEditorUrl: ref ? `https://supabase.com/dashboard/project/${ref}/sql/new` : null,
+    tableUrl: ref ? `https://supabase.com/dashboard/project/${ref}/editor` : null,
+  };
+}
+
 /** Problems that can be spotted from the configuration alone, before calling Supabase. */
 function configProblem(cfg: { url: string; key: string }): string | null {
   if (cfg.key.startsWith("sb_publishable_") || jwtRole(cfg.key) === "anon")
@@ -47,39 +62,104 @@ export interface DossierRow {
   id: string;
   data: unknown;
   updated_at?: string;
+  rev?: number;
 }
 
-async function rest(path: string, init: RequestInit & { prefer?: string } = {}) {
+/** A PostgREST error, with Postgres' error code when there is one (e.g. 23505 duplicate key). */
+export class PgError extends Error {
+  constructor(message: string, public status: number, public code?: string) {
+    super(message);
+  }
+}
+
+/** Calls Supabase's REST API (PostgREST) with the secret key. Throws PgError with a readable message. */
+export async function pg(path: string, init: RequestInit & { prefer?: string } = {}) {
   const cfg = supabaseConfig();
-  if (!cfg) throw new Error("Supabase not configured");
+  if (!cfg) throw new PgError("Supabase not configured", 400);
   const headers: Record<string, string> = { apikey: cfg.key, "Content-Type": "application/json" };
   // Legacy service_role keys are JWTs and also go in Authorization; new sb_secret_ keys only in apikey.
   if (cfg.key.startsWith("eyJ")) headers.Authorization = `Bearer ${cfg.key}`;
   if (init.prefer) headers.Prefer = init.prefer;
   const problem = configProblem(cfg);
-  if (problem) throw new Error(problem);
+  if (problem) throw new PgError(problem, 400);
   let res: Response;
   try {
-    res = await fetch(`${cfg.url}/rest/v1/${path}`, { ...init, headers, cache: "no-store" });
+    const { prefer: _prefer, ...rest } = init;
+    res = await fetch(`${cfg.url}/rest/v1/${path}`, { ...rest, headers, cache: "no-store" });
   } catch {
-    throw new Error(`Cannot reach ${cfg.url}. Check SUPABASE_URL (Project Settings → Data API → Project URL) and that the project is not paused.`);
+    throw new PgError(`Cannot reach ${cfg.url}. Check SUPABASE_URL (Project Settings → Data API → Project URL) and that the project is not paused.`, 502);
   }
   if (!res.ok) {
     const body = await res.text();
-    if (res.status === 404 && /PGRST205|dossiers/.test(body))
-      throw new Error("The `dossiers` table does not exist yet: run supabase/schema.sql in Supabase → SQL Editor.");
+    let code: string | undefined;
+    try {
+      code = JSON.parse(body).code;
+    } catch {}
+    const table = path.split(/[?/]/)[0];
+    if (res.status === 404 && (code === "PGRST205" || /PGRST205/.test(body)))
+      throw new PgError(`The \`${table}\` table does not exist yet: run supabase/schema.sql in Supabase → SQL Editor.`, 404, "PGRST205");
     if (res.status === 401 || /Invalid API key|No API key/i.test(body))
-      throw new Error("Supabase rejected the key. Copy the secret key (sb_secret_…) from Project Settings → API Keys into SUPABASE_SECRET_KEY, then redeploy.");
+      throw new PgError("Supabase rejected the key. Copy the secret key (sb_secret_…) from Project Settings → API Keys into SUPABASE_SECRET_KEY, then redeploy.", 401);
     if (/42501|row-level security|permission denied/i.test(body))
-      throw new Error("Permission denied: the key in SUPABASE_SECRET_KEY is not the secret/service_role key.");
-    throw new Error(`Supabase ${res.status}: ${body.slice(0, 300)}`);
+      throw new PgError("Permission denied: the key in SUPABASE_SECRET_KEY is not the secret/service_role key.", 403, "42501");
+    throw new PgError(`Supabase ${res.status}: ${body.slice(0, 300)}`, res.status, code);
   }
   return res;
 }
+const rest = pg;
 
-export async function listDossiers(): Promise<DossierRow[]> {
-  const res = await rest("dossiers?select=id,data,updated_at&order=updated_at.desc");
+export async function listDossiers(withRev = false): Promise<DossierRow[]> {
+  const res = await rest(`dossiers?select=id,data,updated_at${withRev ? ",rev" : ""}&order=updated_at.desc`);
   return res.json();
+}
+
+/** Just the id and revision of every dossier: cheap enough to poll. */
+export async function listRevs(): Promise<{ id: string; rev: number }[]> {
+  const res = await rest("dossiers?select=id,rev");
+  return res.json();
+}
+
+export async function getDossiers(ids: string[]): Promise<DossierRow[]> {
+  if (!ids.length) return [];
+  const list = ids.map((id) => `"${id}"`).join(",");
+  const res = await rest(`dossiers?select=id,data,updated_at,rev&id=in.(${encodeURIComponent(list)})`);
+  return res.json();
+}
+
+export async function getDossier(id: string): Promise<DossierRow | null> {
+  const res = await rest(`dossiers?select=id,data,updated_at,rev&id=eq.${encodeURIComponent(id)}`);
+  const rows = (await res.json()) as DossierRow[];
+  return rows[0] ?? null;
+}
+
+/**
+ * Saves `data` only if the stored dossier is still at revision `rev` (compare-and-swap).
+ * Returns the new revision, or null when someone saved in between (or the row is gone).
+ */
+export async function updateDossierIf(id: string, data: unknown, rev: number): Promise<number | null> {
+  const res = await rest(`dossiers?id=eq.${encodeURIComponent(id)}&rev=eq.${rev}&select=rev`, {
+    method: "PATCH",
+    prefer: "return=representation",
+    body: JSON.stringify({ data }),
+  });
+  const rows = (await res.json()) as { rev: number }[];
+  return rows[0]?.rev ?? null;
+}
+
+/** Creates a dossier; returns its revision, or null if the id is already taken (never overwrites). */
+export async function insertDossier(id: string, data: unknown): Promise<number | null> {
+  try {
+    const res = await rest("dossiers?select=rev", {
+      method: "POST",
+      prefer: "return=representation",
+      body: JSON.stringify({ id, data, updated_at: new Date().toISOString() }),
+    });
+    const rows = (await res.json()) as { rev?: number }[];
+    return rows[0]?.rev ?? 0;
+  } catch (e) {
+    if (e instanceof PgError && (e.code === "23505" || e.status === 409)) return null;
+    throw e;
+  }
 }
 
 export async function upsertDossiers(rows: DossierRow[]) {
@@ -90,6 +170,28 @@ export async function upsertDossiers(rows: DossierRow[]) {
     prefer: "resolution=merge-duplicates,return=minimal",
     body: JSON.stringify(rows.map((r) => ({ id: r.id, data: r.data, updated_at: now }))),
   });
+}
+
+/** Adds dossiers whose id is not taken yet; existing ones are left exactly as they are. */
+export async function insertMissingDossiers(rows: DossierRow[]) {
+  if (!rows.length) return;
+  const now = new Date().toISOString();
+  await rest("dossiers?on_conflict=id", {
+    method: "POST",
+    prefer: "resolution=ignore-duplicates,return=minimal",
+    body: JSON.stringify(rows.map((r) => ({ id: r.id, data: r.data, updated_at: now }))),
+  });
+}
+
+/** Unconditional save of one dossier (clients that do not send a revision); returns the new revision. */
+export async function upsertDossierRev(id: string, data: unknown): Promise<number | null> {
+  const res = await rest("dossiers?on_conflict=id&select=rev", {
+    method: "POST",
+    prefer: "resolution=merge-duplicates,return=representation",
+    body: JSON.stringify([{ id, data, updated_at: new Date().toISOString() }]),
+  });
+  const rows = (await res.json()) as { rev?: number }[];
+  return rows[0]?.rev ?? null;
 }
 
 export async function deleteDossier(id: string) {
