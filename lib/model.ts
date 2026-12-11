@@ -69,6 +69,7 @@ export function emptyStartup(id: string, name: string): Startup {
     capTable: [],
     competitors: [],
     competitorKpis: DEFAULT_COMPETITOR_KPIS.map((k) => ({ ...k })),
+    keyMetrics: [],
     selfMetrics: {},
     thesis: { strengths: [], risks: [], openQuestions: [], recommendation: "" },
     scoring: DEFAULT_SCORING.map((c) => ({ ...c })),
@@ -194,6 +195,18 @@ export function normalizeStartup(raw: unknown): Startup {
   delete out.product;
   if (!Array.isArray(r.competitorKpis)) out.competitorKpis = base.competitorKpis;
   if (!r.selfMetrics || typeof r.selfMetrics !== "object") out.selfMetrics = {};
+  // Key metrics arrived later: older saves get an empty list (the sector template is shown instead).
+  out.keyMetrics = Array.isArray(r.keyMetrics)
+    ? (r.keyMetrics as unknown[])
+        .filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && typeof (m as { key?: unknown }).key === "string")
+        .map((m) => ({
+          ...m,
+          key: m.key as string,
+          value: typeof m.value === "number" && Number.isFinite(m.value) ? m.value : null,
+          asOf: typeof m.asOf === "string" ? m.asOf : "",
+          note: typeof m.note === "string" ? m.note : "",
+        }))
+    : [];
   return out;
 }
 

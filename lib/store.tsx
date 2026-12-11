@@ -78,6 +78,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      // Before sign-in the API answers 401 and nothing should be written: stay unloaded
+      // (signing in reloads the page, which loads the data).
+      if (window.location.pathname === "/login") return;
       const local = readLocal();
       try {
         const json = await api("/api/dossiers");

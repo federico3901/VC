@@ -69,6 +69,24 @@ export interface Competitor {
   metrics?: Record<string, number | null>; // KPI id → value, for the comparison charts
 }
 
+export type MetricUnit = "$" | "%" | "#" | "x" | "months" | "days";
+
+/**
+ * One entry of a company's Key metrics list.
+ * Library metrics (core or sector) carry only `key`: label, unit and definition come from lib/metrics.ts.
+ * Core metrics take their value from the matching dossier field (e.g. ARR → traction.arr), so `value`
+ * is only used for sector and custom metrics. Custom metrics ("custom:<slug>") carry their own label/unit.
+ */
+export interface KeyMetric {
+  key: string;
+  value: number | null;
+  asOf: string; // YYYY-MM the value refers to
+  note: string;
+  label?: string;
+  unit?: MetricUnit;
+  higherIsBetter?: boolean | null;
+}
+
 /** A KPI used to compare the company with its competitors. */
 export interface CompetitorKpi {
   id: string;
@@ -189,6 +207,8 @@ export interface Startup {
   capTable: CapRow[];
   competitors: Competitor[];
   competitorKpis: CompetitorKpi[];
+  /** Key metrics shown for this company; empty = the sector template is used until edited. */
+  keyMetrics: KeyMetric[];
   selfMetrics: Record<string, number | null>; // the company's own KPI values (override `from`)
   thesis: {
     strengths: string[];

@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Meter, StatusBadge, Toast } from "@/components/bits";
 import { catColor, LineChart, MarketCircles, StackBar } from "@/components/charts";
 import { CompetitorCharts, CompetitorKpiEditor } from "@/components/competition";
+import { KeyMetricsBody, keyMetricsProgress } from "@/components/key-metrics";
 import { ProcessControls, ProcessStrip } from "@/components/process";
 import { DossierProvider, Field, ListEditor, Section, StringList, useDossier, useEditing } from "@/components/dossier";
 import { completeness, ddProgress, emptyProduct, postMoney, setPath, TRACKED_FIELDS, weightedScore } from "@/lib/model";
@@ -35,6 +36,7 @@ const SECTIONS = [
   { id: "product", label: "Products" },
   { id: "market", label: "Market" },
   { id: "traction", label: "Traction" },
+  { id: "keymetrics", label: "Key metrics" },
   { id: "round", label: "Cap table & round" },
   { id: "competition", label: "Competition" },
   { id: "thesis", label: "Thesis & risks" },
@@ -123,6 +125,10 @@ export default function DossierPage() {
   const comp = completeness(s);
   // Founder-facing fields per section: how many are filled out of how many are tracked.
   const sectionProgress = (sec: string) => {
+    if (sec === "keymetrics") {
+      const km = keyMetricsProgress(s);
+      return km.total ? km : null;
+    }
     const total = TRACKED_FIELDS.filter((f) => f.section === sec).length;
     return total ? { total, filled: total - comp.missing.filter((m) => m.section === sec).length } : null;
   };
@@ -175,6 +181,7 @@ export default function DossierPage() {
             <Product />
             <Market />
             <Traction />
+            <KeyMetrics />
             <Round />
             <Competition />
             <Thesis />
@@ -499,9 +506,17 @@ function TractionBody() {
   );
 }
 
+function KeyMetrics() {
+  return (
+    <Section id="keymetrics" n={6} title="Key metrics">
+      <KeyMetricsBody />
+    </Section>
+  );
+}
+
 function Round() {
   return (
-    <Section id="round" n={6} title="Cap table & round">
+    <Section id="round" n={7} title="Cap table & round">
       <RoundBody />
     </Section>
   );
@@ -619,7 +634,7 @@ function RoundBody() {
 
 function Competition() {
   return (
-    <Section id="competition" n={7} title="Competition">
+    <Section id="competition" n={8} title="Competition">
       <CompetitionBody />
     </Section>
   );
@@ -674,7 +689,7 @@ function CompetitionBody() {
 
 function Thesis() {
   return (
-    <Section id="thesis" n={8} title="Thesis & risks">
+    <Section id="thesis" n={9} title="Thesis & risks">
       <div className="grid g-3">
         <div>
           <div className="eyebrow" style={{ marginBottom: 8, color: "var(--ok)" }}>Why it could be big</div>
@@ -703,7 +718,7 @@ function Scoring() {
   return (
     <Section
       id="scoring"
-      n={9}
+      n={10}
       title="Scoring & due diligence"
       aside={<span className="eyebrow">DD {dd.done}/{dd.total}{dd.flags ? ` · ${dd.flags} red flag` : ""}</span>}
     >
@@ -835,7 +850,7 @@ function ScoringBody() {
 
 function Documents() {
   return (
-    <Section id="documents" n={10} title="Documents">
+    <Section id="documents" n={11} title="Documents">
       <DocumentsBody />
     </Section>
   );
@@ -941,7 +956,7 @@ function Notes({ onToast }: { onToast: (m: string) => void }) {
   return (
     <Section
       id="notes"
-      n={11}
+      n={12}
       title="Notes & calls"
       editable={false}
       aside={<button className="btn small primary" onClick={() => setOpen((o) => !o)}>{open ? "Close" : "+ Log call / note"}</button>}

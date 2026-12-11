@@ -88,7 +88,12 @@ export default function Dashboard() {
             <h2 className="panel-title">Sectors</h2>
             <span className="eyebrow">Top 8</span>
           </div>
-          <HBars rows={m.bySector} labelWidth={118} format={(v) => String(v)} />
+          <HBars
+            rows={m.bySector}
+            labelWidth={118}
+            format={(v) => String(v)}
+            onClick={(l) => router.push(`/companies?view=sectors#${encodeURIComponent(l)}`)}
+          />
         </div>
         <div className="panel">
           <div className="panel-head">

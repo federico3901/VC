@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
+import { sectorsInUse } from "@/lib/metrics";
 import { completeness, weightedScore } from "@/lib/model";
 import { date, money } from "@/lib/format";
 import { DEAL_STATUSES, STAGES, type Startup } from "@/lib/types";
@@ -9,11 +10,21 @@ import { Meter, Monogram, SearchIcon, StatusBadge } from "./bits";
 
 type SortKey = "name" | "status" | "raising" | "score" | "complete" | "lastContact";
 
-export function PipelineTable({ startups, initialStatus = "" }: { startups: Startup[]; initialStatus?: string }) {
+export function PipelineTable({
+  startups,
+  initialStatus = "",
+  initialSector = "",
+}: {
+  startups: Startup[];
+  initialStatus?: string;
+  initialSector?: string;
+}) {
   const router = useRouter();
   const [q, setQ] = useState("");
   const [status, setStatus] = useState(initialStatus);
   const [stage, setStage] = useState("");
+  const [sector, setSector] = useState(initialSector);
+  const sectors = useMemo(() => sectorsInUse(startups), [startups]);
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "lastContact", dir: -1 });
 
   const rows = useMemo(() => {
@@ -21,6 +32,7 @@ export function PipelineTable({ startups, initialStatus = "" }: { startups: Star
     const list = startups
       .filter((s) => !status || s.status === status)
       .filter((s) => !stage || s.stage === stage)
+      .filter((s) => !sector || s.sectors.includes(sector))
       .filter(
         (s) =>
           !term ||
@@ -38,7 +50,7 @@ export function PipelineTable({ startups, initialStatus = "" }: { startups: Star
       }
     };
     return list.sort((a, b) => (val(a) > val(b) ? sort.dir : val(a) < val(b) ? -sort.dir : 0));
-  }, [startups, q, status, stage, sort]);
+  }, [startups, q, status, stage, sector, sort]);
 
   const th = (key: SortKey, label: string, right = false) => (
     <th className={right ? "r" : undefined}>
@@ -69,6 +81,12 @@ export function PipelineTable({ startups, initialStatus = "" }: { startups: Star
           <option value="">All stages</option>
           {STAGES.map((s) => (
             <option key={s}>{s}</option>
+          ))}
+        </select>
+        <select className="select" value={sector} onChange={(e) => setSector(e.target.value)} aria-label="Sector">
+          <option value="">All sectors</option>
+          {sectors.map((x) => (
+            <option key={x}>{x}</option>
           ))}
         </select>
         <span className="eyebrow" style={{ marginLeft: "auto" }}>

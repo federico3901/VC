@@ -2,7 +2,9 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
+import Link from "next/link";
 import { PipelineTable } from "@/components/PipelineTable";
+import { SectorGroups } from "@/components/SectorGroups";
 import { emptyStartup, slugify } from "@/lib/model";
 import { today } from "@/lib/format";
 import { useStore } from "@/lib/store";
@@ -14,6 +16,13 @@ function Companies() {
   const router = useRouter();
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
+  const view = params.get("view") === "sectors" ? "sectors" : "list";
+  const setView = (v: "list" | "sectors") => {
+    const q = new URLSearchParams(params.toString());
+    if (v === "sectors") q.set("view", "sectors");
+    else q.delete("view");
+    router.replace(`/companies${q.toString() ? `?${q}` : ""}`, { scroll: false });
+  };
 
   useEffect(() => {
     if (params.get("new")) setCreating(true);
@@ -80,9 +89,21 @@ function Companies() {
         </form>
       )}
 
-      <section className="panel">
-        <PipelineTable startups={startups} initialStatus={params.get("status") ?? ""} />
-      </section>
+      <div className="row" style={{ marginBottom: 12 }}>
+        <div className="seg" role="tablist" aria-label="View">
+          <button role="tab" aria-selected={view === "list"} className={view === "list" ? "on" : ""} onClick={() => setView("list")}>List</button>
+          <button role="tab" aria-selected={view === "sectors"} className={view === "sectors" ? "on" : ""} onClick={() => setView("sectors")}>By sector</button>
+        </div>
+        <Link className="btn ghost small" href="/compare">Compare companies →</Link>
+      </div>
+
+      {view === "sectors" ? (
+        <SectorGroups startups={startups} />
+      ) : (
+        <section className="panel">
+          <PipelineTable startups={startups} initialStatus={params.get("status") ?? ""} initialSector={params.get("sector") ?? ""} />
+        </section>
+      )}
     </main>
   );
 }

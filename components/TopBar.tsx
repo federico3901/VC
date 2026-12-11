@@ -17,6 +17,7 @@ const LINKS = [
   { href: "/", label: "Dashboard" },
   { href: "/companies", label: "Companies" },
   { href: "/process", label: "Process" },
+  { href: "/compare", label: "Compare" },
   { href: "/import", label: "Notion sync" },
 ];
 
