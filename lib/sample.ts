@@ -1,4 +1,5 @@
 // Fictional sample data. None of these companies, people or numbers are real.
+import { setMetricValue } from "./metrics";
 import { emptyStartup } from "./model";
 import { PROCESS, stageIndex, stageOfStatus, type Channel } from "./process";
 import type { DealStatus, Provenance, Stage, Startup } from "./types";
@@ -293,6 +294,7 @@ function lite(
     oneLiner?: string;
     channel: Channel;
     declinedAt?: "screening" | "deepdive";
+    metrics?: Record<string, number>;
   },
 ): Startup {
   const s = emptyStartup(id, name);
@@ -338,13 +340,19 @@ function lite(
       body: "Row created in Deal Flow.",
     },
   ];
+  for (const [key, v] of Object.entries(o.metrics ?? {})) Object.assign(s, setMetricValue(s, key, v));
   return s;
+}
+
+function withMetrics(s: Startup, metrics: Record<string, number>): Startup {
+  return Object.entries(metrics).reduce((acc, [key, v]) => setMetricValue(acc, key, v), s);
 }
 
 export function sampleStartups(): Startup[] {
   return [
-    kestrel(),
+    withMetrics(kestrel(), { acv: 45_000, pilot_conversion: 75, sales_cycle: 62, grr: 94, usage_growth_mom: 14, compute_cost_pct_revenue: 9 }),
     lite("ampere-grid", "Ampere Grid", {
+      metrics: { backlog: 2_400_000, pilot_conversion: 60, nrr: 118, burn_multiple: 1.8, cac_payback: 16 },
       channel: "Events",
       tagline: "Software-defined battery dispatch for C&I sites",
       sectors: ["Climate Tech", "SaaS"],
@@ -359,6 +367,7 @@ export function sampleStartups(): Startup[] {
       oneLiner: "Optimises behind-the-meter batteries to cut demand charges.",
     }),
     lite("tessellate-robotics", "Tessellate Robotics", {
+      metrics: { units_deployed: 46, revenue_ttm: 2_900_000, autonomy_rate: 91, fleet_uptime: 97, customer_payback: 14, hardware_margin: 31 },
       channel: "Outbound",
       tagline: "Autonomous palletising cells as a service",
       sectors: ["Robotics", "AI/ML"],
@@ -372,6 +381,7 @@ export function sampleStartups(): Startup[] {
       lastContact: "2026-10-11",
     }),
     lite("fieldnote", "Fieldnote", {
+      metrics: { pilot_conversion: 40, seat_utilization: 64 },
       channel: "Inbound form",
       tagline: "Voice-first CRM for field sales reps",
       sectors: ["SaaS", "AI/ML"],
@@ -391,6 +401,7 @@ export function sampleStartups(): Startup[] {
       lastContact: "2026-10-22",
     }),
     lite("patchwork-dev", "Patchwork", {
+      metrics: { wau: 1_800, free_to_paid: 4.2, activation_rate: 38, downloads_growth: 11, nrr: 112 },
       channel: "Accelerators",
       tagline: "Automated dependency upgrades with test-verified PRs",
       sectors: ["DevTools"],
@@ -404,6 +415,7 @@ export function sampleStartups(): Startup[] {
       lastContact: "2026-10-09",
     }),
     lite("quillmark", "Quillmark", {
+      metrics: { pilot_conversion: 25, seat_utilization: 41, tier1_legal_customers: 3, acv: 28_000 },
       channel: "Warm Intros", declinedAt: "deepdive",
       tagline: "Contract redlining copilot for in-house legal",
       sectors: ["LegalTech", "AI/ML"],
@@ -417,6 +429,7 @@ export function sampleStartups(): Startup[] {
       lastContact: "2026-09-02",
     }),
     lite("orbitwell", "Orbitwell", {
+      metrics: { active_patients: 2_300, backlog: 900_000, sales_cycle: 140, nrr: 121 },
       channel: "Warm Intros",
       tagline: "Remote monitoring for post-surgical patients",
       sectors: ["HealthTech"],
