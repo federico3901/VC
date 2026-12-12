@@ -1322,6 +1322,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (w && rebased(id, w, (taken ??= readTaken(Date.now())))) {
           pending.current.set(id, w.data);
           rebasedTo.current.set(id, w.data);
+          // Its saves with no answer so far carried no newer copy than that one: settled by it.
+          unsure.current.delete(id);
         }
         written.current.set(id, { at: editedAt.current.get(id) ?? now, data });
         const base = pending.current.get(id) ?? null;
@@ -1515,11 +1517,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // can be deleted there now, so old work no longer brings it back.
           if (goneMade.size) {
             const held = (s: Startup | null | undefined) => marks(s).some((m) => goneMade.has(m));
-            const proof = [
-              ...server.filter(held),
-              ...journal.filter((e) => e.kind === "save" && triesOf(e).some((t) => idsOf(t).some((i) => landed?.has(i)))).flatMap((e) => [e.base, e.data]),
-            ];
-            const up = proof.length ? [...family(proof, journal, true)].filter((m) => goneMade.has(m)) : [];
+            const onServer = server.filter(held);
+            const sent = journal.filter((e) => e.kind === "save" && triesOf(e).some((t) => idsOf(t).some((i) => landed?.has(i))));
+            const proof = [...onServer, ...sent.flatMap((e) => [e.base, e.data])];
+            // (Through the work on those companies only, as a confirmed save does, see dropMade: work under
+            // another id may be another copy, which is kept where it is.)
+            const ids = new Set([...onServer.map((x) => x.id), ...sent.map((e) => e.id)]);
+            const up = proof.length ? [...family(proof, journal.filter((e) => ids.has(e.id)), true)].filter((m) => goneMade.has(m)) : [];
             if (up.length) {
               noteGoneMade(up, now, true);
               goneMade = new Set(Object.keys(readGoneMade(now)));
@@ -1810,11 +1814,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // React runs the update. Same for saves of ours that got no answer (see settle).
     const baseOf = new Map(list.map((t) => [t.id, bases.current.get(t.id)]));
     const triesFor = new Map(list.map((t) => [t.id, unsure.current.get(t.id)]));
-    // A load replayed and saved the copy this tab last wrote (see rebased): the work starts from it.
+    // A load replayed and saved the copy this tab last wrote (see rebased): the work starts from it,
+    // unless a later save of this tab is in their copy (its saves before that copy are settled by it).
     const ours = list.filter((t) => pending.current.has(t.id));
     const taken = ours.length && (written.current.size || rebasedTo.current.size) ? readTaken(Date.now()) : undefined;
     const replayedFor = new Map<string, Startup>();
     for (const t of taken ? ours : []) {
+      const w = written.current.get(t.id);
+      if (w && rebased(t.id, w, taken!)) triesFor.delete(t.id);
       const c = replayedCopy(t.id, written.current, rebasedTo.current, taken);
       if (!c) continue;
       replayedFor.set(t.id, c);
@@ -1828,7 +1835,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const i = next.findIndex((x) => x.id === theirs.id);
         if (i >= 0 && pending.current.has(theirs.id)) {
           const replayed = replayedFor.get(theirs.id);
-          const { landed, unsureOnly } = replayed ? { landed: normalizeStartup(replayed), unsureOnly: false } : settle(triesFor.get(theirs.id), theirs, receipts);
+          const settled = settle(triesFor.get(theirs.id), theirs, receipts);
+          const { landed, unsureOnly } = !settled.landed && replayed ? { landed: normalizeStartup(replayed), unsureOnly: settled.unsureOnly } : settled;
           const base = landed ?? parse(baseOf.get(theirs.id)) ?? normalizeStartup(emptyStartup(theirs.id, next[i].name));
           next[i] = normalizeStartup(
             unsureOnly ? merge3(ownBase(base, theirs, sentCopies(triesFor.get(theirs.id), theirs)) as Startup, theirs, next[i]) : merge3(base, next[i], theirs),
@@ -1914,20 +1922,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         continue;
       }
       const theirs = normalizeStartup(json.data);
+      // A load replayed and saved the copy this tab last wrote (see rebased): this tab's saves with no
+      // answer so far carried no newer copy, it settles them.
+      const w = written.current.get(id);
+      if (w && rebased(id, w, readTaken(Date.now()))) {
+        rebasedTo.current.set(id, w.data);
+        unsure.current.delete(id);
+        written.current.delete(id);
+      }
       // A save of ours that got no answer may be in their copy. If it is exactly their copy, or its
       // receipt says so, it went through: start from it. If that cannot be told, their values stay
       // where both sides changed, except those our saves carried (see ownBase).
       const tries = unsure.current.get(id);
       let { landed, unsureOnly } = settle(tries, theirs);
       if (unsureOnly) ({ landed, unsureOnly } = settle(tries, theirs, await receiptsFor(id, tries)));
-      // A load replayed the copy this tab last wrote to the journal and saved it: it went through.
+      // If none of those later saves did, the copy a load replayed and saved went through: start from it.
       const replayed = replayedCopy(id, written.current, rebasedTo.current);
       rebasedTo.current.delete(id);
       if (replayed) written.current.delete(id);
-      if (!landed && replayed) {
-        landed = normalizeStartup(replayed);
-        unsureOnly = false;
-      }
+      if (!landed && replayed) landed = normalizeStartup(replayed);
       // Read only now: what was typed while the receipts were asked for is part of it.
       if (pendingDel.current.has(id)) return false;
       const base = bases.current.get(id);
