@@ -107,7 +107,8 @@ export interface PendingEntry {
   sentRev?: number | null;
   sentData?: Startup;
   // A deletion made while the server could not be reached: the journal's work the view showed on the
-  // company deleted (that tab's entry, by its id and time), deleted with it wherever it belongs.
+  // company deleted (that tab's entry, by its id and time), deleted with it wherever it belongs; other
+  // work on that company in the journal was not seen and is kept (see toApply). Empty: none was shown.
   covers?: { tab: string; id: string; at?: string }[];
 }
 
@@ -303,22 +304,29 @@ function readCachedRevs(raw: string | null): Map<string, number> {
   return out;
 }
 
-// Journal entries a load replayed: "tab|id|kind" -> [the entry's time, when it was replayed]. Kept
-// KEEP_DAYS; earlier versions do not read it.
+// Journal entries a load replayed: "tab|id|kind" -> [the entry's time, when it was replayed, a digest
+// of its copy]. Kept KEEP_DAYS; earlier versions do not read it.
 const TAKEN = `${KEY}.taken`;
 const takenKey = (e: PendingEntry) => `${e.tab}|${e.id}|${e.kind}`;
-function readTaken(now: number): Record<string, [string, number]> {
-  const out: Record<string, [string, number]> = {};
+type Taken = [string, number, string?];
+function readTaken(now: number): Record<string, Taken> {
+  const out: Record<string, Taken> = {};
   try {
     const j = JSON.parse(localStorage.getItem(TAKEN) || "{}");
     if (j && typeof j === "object" && !Array.isArray(j))
       for (const [k, v] of Object.entries(j))
-        if (Array.isArray(v) && typeof v[0] === "string" && typeof v[1] === "number" && now - v[1] < KEEP_DAYS * 86_400_000) out[k] = [v[0], v[1]];
+        if (Array.isArray(v) && typeof v[0] === "string" && typeof v[1] === "number" && now - v[1] < KEEP_DAYS * 86_400_000)
+          out[k] = typeof v[2] === "string" ? [v[0], v[1], v[2]] : [v[0], v[1]];
   } catch {}
   return out;
 }
-function writeTaken(taken: Record<string, [string, number]>, replayed: PendingEntry[], now: number) {
-  for (const e of replayed) if (unsent(e) && typeof e.at === "string" && (taken[takenKey(e)]?.[0] ?? "") < e.at) taken[takenKey(e)] = [e.at, now];
+function writeTaken(taken: Record<string, Taken>, replayed: PendingEntry[], now: number) {
+  for (const e of replayed) {
+    if (!unsent(e) || typeof e.at !== "string") continue;
+    const r = taken[takenKey(e)];
+    const d = digest(e.data ?? null);
+    if (!r || r[0] < e.at || r[2] !== d) taken[takenKey(e)] = [r && r[0] > e.at ? r[0] : e.at, now, d];
+  }
   try {
     if (Object.keys(taken).length) localStorage.setItem(TAKEN, JSON.stringify(taken));
     else localStorage.removeItem(TAKEN);
@@ -397,6 +405,32 @@ const origOf = (e: PendingEntry) => ORIG.get(e) ?? e;
 // The order work is applied in: a company created here first (work made on copies of it follows it,
 // whenever it was made; the creation carries its tab's latest edit time).
 const madeFirst = (es: PendingEntry[]) => [...es.filter(madeHere), ...es.filter((e) => !madeHere(e))];
+// Is `e` (as the journal had it) among the work the deletion `d` was made on? Only a deletion that says
+// what its view showed (covers) can tell.
+const covered = (d: PendingEntry, e: PendingEntry) => {
+  const o = origOf(e);
+  return Array.isArray(d.covers) && d.covers.some((c) => c?.tab === o.tab && c.id === o.id && c.at === o.at);
+};
+/**
+ * Of a company's entries (in the order made), the work to apply, in the order to apply it; null: its
+ * deletion decides. The newest deletion takes the work before it, except work its view did not show
+ * (covers): that is concurrent with it, and edits beat deletions. `keepWork`: all of it applies.
+ */
+function toApply(es: PendingEntry[], keepWork: boolean): PendingEntry[] | null {
+  if (keepWork) return madeFirst(es);
+  const kinds = es.map((x) => x.kind);
+  const lastDel = kinds.lastIndexOf("delete");
+  if (lastDel < 0) return madeFirst(es);
+  const del = es[lastDel];
+  const prevDel = lastDel > 0 ? kinds.lastIndexOf("delete", lastDel - 1) : -1;
+  const unseen = Array.isArray(del.covers) ? es.slice(prevDel + 1, lastDel).filter((e) => e.kind === "save" && !covered(del, e)) : [];
+  if (lastDel === es.length - 1 && !unseen.length) return null;
+  return madeFirst([...unseen, ...es.slice(lastDel + 1)]);
+}
+// Work made on a copy of a company created here before that tab's latest edit of it: where both
+// changed, the creating tab's later edit stays (it is applied first, see madeFirst).
+const madeAt = (es: PendingEntry[]) => es.filter(madeHere).reduce((m, x) => ((x.at ?? "") > m ? (x.at ?? "") : m), "");
+const olderThanMade = (e: PendingEntry, made: string) => !madeHere(e) && !!e.base && (e.at ?? "") < made;
 
 // Work with no known revision that was never sent: it never reached the server.
 const unsent = (e: PendingEntry) => e.rev == null && !triesOf(e).length;
@@ -406,8 +440,8 @@ const madeHere = (e: PendingEntry) => e.kind === "save" && !e.base && !!e.data &
  * The work on a company that belongs to another one than `srv`, the server's company with its id
  * (see replayJournal): a company created here that never left this browser, and the work done on
  * copies of it (as far as their notes tell, or made after it without a known revision). None when
- * `srv` is that company (saved after all, or a copy of it that merging it into only adds to: see
- * fitsIn), or when a save of it may have gone through.
+ * `srv` is that company (saved after all, or a copy of it that already holds all of it: see fitsIn),
+ * or when a save of it may have gone through.
  */
 function otherCompany(es: PendingEntry[], srv: Startup): PendingEntry[] {
   const from = es.findIndex(madeHere);
@@ -419,6 +453,8 @@ function otherCompany(es: PendingEntry[], srv: Startup): PendingEntry[] {
   const moved = es.filter((e, i) => {
     if (!unsent(e)) return false;
     if (madeHere(e)) return true;
+    // A deletion that says what its view showed goes with it only if it was made on it.
+    if (e.kind === "delete" && Array.isArray(e.covers)) return es.some((x) => x.kind === "save" && (madeHere(x) || inFamily(x.base, fam)) && covered(e, x));
     const base = e.kind === "save" ? e.base : null;
     // A copy of only one of the two tells; otherwise, made after it.
     const ofSrv = sameOrigin(base, srv);
@@ -431,13 +467,15 @@ function otherCompany(es: PendingEntry[], srv: Startup): PendingEntry[] {
 
 /**
  * A copy `srv` of the company `d` created here (they share a note, or the Notion page both were
- * imported from) that `d`, merged in as a creation
- * (from an empty company), only adds to: no value both hold differently, so whichever copy reached the
- * server first and whatever was changed there since, nothing is undone and nothing of `d` is lost.
+ * imported from) that already holds all of `d`: merged in as a creation (from an empty company), `d`
+ * changes nothing there (e.g. it was saved after all, and others only added to it since). Anything
+ * else could be something removed there since (a note deleted, a field cleared), which the merge
+ * would bring back: `d` is then another copy (see otherCompany).
  */
 function fitsIn(d: Startup, srv: Startup) {
   const from = normalizeStartup(emptyStartup(srv.id, d.name));
-  return same(merge3(from, d, srv), merge3(from, srv, d));
+  const a = merge3(from, srv, d);
+  return same(merge3(from, d, srv), a) && same(normalizeStartup(a), srv);
 }
 
 /**
@@ -482,11 +520,8 @@ function homeAll(entries: PendingEntry[], all: Startup[], taken: Set<string>, ke
   // Work a later deletion made without the server covers (it was shown on the company deleted): it
   // goes with that deletion, which then decides as the newest.
   // (Matched as the journal had it: the load may have moved both under an uploaded company's new id.)
-  const coveredBy = (e: PendingEntry) => {
-    if (e.kind !== "save") return undefined;
-    const o = origOf(e);
-    return entries.find((d) => d.kind === "delete" && Array.isArray(d.covers) && (d.at ?? "") >= (e.at ?? "") && d.covers.some((c) => c?.tab === o.tab && c.id === o.id && c.at === o.at));
-  };
+  const coveredBy = (e: PendingEntry) =>
+    e.kind === "save" ? entries.find((d) => d.kind === "delete" && (d.at ?? "") >= (e.at ?? "") && covered(d, e)) : undefined;
   for (const e0 of entries) {
     const d = coveredBy(e0);
     if (d) {
@@ -629,7 +664,7 @@ function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[]
 
 /**
  * Applies work left in the journal to the list just loaded from the server. Per company, entries are
- * taken in the order they were made, and the newest decides between saving and deleting.
+ * taken in the order they were made (a company created here first: see madeFirst), and the newest decides between saving and deleting (see toApply).
  * - The edit is merged into the server copy: it wins on fields both sides changed if nobody changed
  *   the company since, or if it is recent; else the server's values stay.
  * - A save the page never saw answered (`tries`) may have gone through. It did if the server has a
@@ -702,17 +737,19 @@ export function replayJournal(
     // Work made on a copy of this company while it was shown under another id beats its deletion:
     // the view that deleted it did not show that work on it.
     const keepWork = es.some((e) => homed.has(e));
-    if (last.kind === "delete" && !keepWork) {
+    const work = toApply(es, keepWork);
+    if (!work) {
       if (srv && last.rev != null && srvRev === last.rev) {
         list = list.filter((x) => x.id !== id);
         deletes.set(id, last.rev);
       }
       continue;
     }
+    const made = madeAt(es);
     let cur = list.find((x) => x.id === id);
     let at: string | undefined;
     let applied = false;
-    for (const e of madeFirst(es.slice(keepWork ? 0 : es.map((x) => x.kind).lastIndexOf("delete") + 1))) {
+    for (const e of work) {
       if (e.kind !== "save" || !e.data) continue;
       const mine = normalizeStartup(e.data);
       if (mine.sample) continue;
@@ -760,7 +797,7 @@ export function replayJournal(
         // except values it holds that one of these saves carried: those are ours (see ownBase).
         const unsure = wasSent && went === null && !!srv;
         if (unsure) from = ownBase(from, cur, [...tries.map((t) => (t.data ? normalizeStartup(t.data) : mine)), ...goneCopies(tries[0]?.gone, cur)]);
-        const mineWins = !unsure && (unchanged || fresh || !srv);
+        const mineWins = !unsure && (unchanged || fresh || !srv) && !olderThanMade(e, made);
         cur = normalizeStartup(mineWins ? merge3(from as Startup, mine, cur) : merge3(from as Startup, cur, mine));
       }
       at = e.at;
@@ -797,7 +834,11 @@ export function withJournal(list: Startup[], journal: PendingEntry[], you: strin
   // The company `es` leave (from `start`, the cached copy), or null if deleted.
   const show = (id: string, es: PendingEntry[], start: Startup | undefined): Startup | null => {
     const keepWork = es.some((e) => homed.has(e)); // see replayJournal
+    // Deleted here last: not shown (work its deletion did not see may bring it back at the next load,
+    // see toApply; until then, the view stays as the user left it).
     if (!keepWork && es[es.length - 1].kind === "delete") return null;
+    const work = madeFirst(es.slice(keepWork ? 0 : es.map((x) => x.kind).lastIndexOf("delete") + 1));
+    const made = madeAt(es);
     const cachedRev = revs.get(id);
     let cur = start;
     // A copy without a revision (the cached one, or the one built here when the list has none) whose
@@ -809,7 +850,7 @@ export function withJournal(list: Startup[], journal: PendingEntry[], you: strin
       const ref = start ?? cur;
       return !!ref && !!fam && cachedRev == null && marks(ref).length > 0 && e.kind === "save" && marks(e.base).length > 0 && !inFamily(e.base, fam);
     };
-    for (const e of madeFirst(es.slice(keepWork ? 0 : es.map((x) => x.kind).lastIndexOf("delete") + 1))) {
+    for (const e of work) {
       if (e.kind !== "save" || !e.data || elsewhere(e)) continue;
       const mine = normalizeStartup(e.data);
       if (mine.sample) continue;
@@ -818,7 +859,7 @@ export function withJournal(list: Startup[], journal: PendingEntry[], you: strin
         cur = mine;
       } else {
         const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(id, mine.name));
-        const mineWins = cachedRev == null || e.rev === cachedRev;
+        const mineWins = (cachedRev == null || e.rev === cachedRev) && !olderThanMade(e, made);
         cur = normalizeStartup(mineWins ? merge3(from, mine, cur) : merge3(from, cur, mine));
       }
       // What the view shows on this company (see forget).
@@ -1071,7 +1112,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       for (const id of pendingDel.current) {
         const covers = delCovers.current.get(id);
-        out.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null, ...(covers?.length ? { covers } : {}) });
+        out.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null, ...(covers ? { covers } : {}) });
       }
       return out;
     };
@@ -1216,7 +1257,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // Work a load already replayed (its tab looked gone: e.g. frozen in the background) that the tab
           // wrote back unchanged when it woke is not replayed again (see TAKEN).
           const taken = readTaken(now);
-          const again = (e: PendingEntry) => unsent(e) && (taken[takenKey(e)]?.[0] ?? "") >= (e.at ?? "\uffff");
+          // (The same copy: a clock set back must not make a later edit look like the one replayed.)
+          const again = (e: PendingEntry) => {
+            const r = taken[takenKey(e)];
+            return unsent(e) && !!r && r[0] >= (e.at ?? "\uffff") && (r[2] === undefined || r[2] === digest(e.data ?? null));
+          };
           const replay = journal.filter((e) => !ofLiveTab(e) && !expired(e) && mineToReplay(e) && !again(e));
           const keep = journal.filter((e) => ofLiveTab(e) || (!expired(e) && !mineToReplay(e) && !again(e)));
           // Only a receipt is proof: a save without one is "cannot tell" (receipts are written after the save).
@@ -1471,6 +1516,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         for (const [id, v] of after) {
           if (v === undefined) unstored.current.delete(id);
           else unstored.current.set(id, v);
+        }
+        // A company now shown as the other tab's list has it no longer shows the journal's work this
+        // tab's view put on it: a deletion of it covers none (see forget).
+        for (const id of [...shownWork.current.keys()]) {
+          const was = all.find((x) => x.id === id);
+          const now = next.find((x) => x.id === id);
+          if (!was || !now || (now !== was && !same(now, was))) shownWork.current.set(id, []);
         }
         followed.current = next;
         tookIn.current.set(next, raw);
@@ -1762,8 +1814,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!createdHere || covers.length) {
           pendingDel.current.add(id);
           delRev.current.set(id, revs.current.get(id) ?? null);
-          if (covers.length) delCovers.current.set(id, covers);
-          else delCovers.current.delete(id);
+          delCovers.current.set(id, covers);
         }
       } else if (!unstored.current.has(id)) {
         unstored.current.set(id, latest.current.find((x) => x.id === id) ?? null);
