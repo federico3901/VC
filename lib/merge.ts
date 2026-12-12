@@ -144,12 +144,18 @@ export function ownBase(base: Json, theirs: Json, sent: Json[]): Json {
   const out: Entry[] = entries(b, ids[0])
     .filter(([id]) => T.has(id) || !removedByUs(id))
     .map(([id, x]) => [id, T.has(id) ? ownBase(x, T.get(id), sentById.get(id) ?? []) : x]);
-  // Items our saves added (in the server copy, so one went through), placed as there.
+  // Items our saves added (in the server copy, so one went through), placed as there. A library key
+  // metric may also have been added by the server on its own (a sector template filled in when a
+  // teammate set another metric): its empty values there are then not filled in yet. (Custom metrics
+  // are not in templates.)
+  const byKey = ids.kind === "field" && ![b, theirs, ...lists].every((l) => keyed(l, "id"));
   theirs.forEach((t, i) => {
     const id = ids[1][i];
     if (out.some(([x]) => x === id) || !sentById.has(id)) return;
-    const v = ownBase(undefined, t, sentById.get(id)!);
-    if (v === undefined) return; // nothing of it is known to be ours
+    const sl = sentById.get(id)!;
+    const shared = byKey && !id.startsWith("custom:");
+    const v = ownBase(shared ? blankBase(sl[sl.length - 1], t) : undefined, t, sl);
+    if (v === undefined) return; // nothing of it is known to be ours (or not filled in)
     const prev = ids[1].slice(0, i).reverse().find((x) => out.some(([y]) => y === x));
     out.splice(prev ? out.findIndex(([y]) => y === prev) + 1 : 0, 0, [id, v]);
   });

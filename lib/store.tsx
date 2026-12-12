@@ -130,25 +130,55 @@ export interface AttemptRecord {
 /**
  * Saves with no answer that were no longer kept (too many): digests of the copies they carried, and
  * of each of their top-level field values. A server copy, or field value, with one of these digests
- * came from one of our saves.
+ * came from one of our saves. `vals`: those top-level values themselves (each once, the latest up to
+ * GONE_VALS characters), so that a row or sub-field one of them carried is still known to be ours
+ * when someone else changed another part of the same field.
  */
 export interface Gone {
   whole: string[];
   fields: Record<string, string[]>;
+  vals?: [string, unknown][];
 }
+const GONE_VALS = 400_000;
 const digest = (v: unknown) => fingerprint(JSON.stringify(canon(v)));
-function addGone(into: { gone?: Gone }, copy: Record<string, unknown>) {
+function addGone(into: { gone?: Gone }, copy: Record<string, unknown>, withValues: boolean) {
   const g = (into.gone ??= { whole: [], fields: {} });
   const add = (list: string[], d: string) => (list.includes(d) ? list : [...list, d].slice(-50));
   g.whole = add(g.whole, digest(copy));
   for (const [k, v] of Object.entries(copy)) g.fields[k] = add(g.fields[k] ?? [], digest(v));
+  if (!withValues) return;
+  const vals = [...(g.vals ?? [])];
+  const seen = new Set(vals.map(([k, v]) => `${k}\u0000${JSON.stringify(v)}`));
+  for (const [k, v] of Object.entries(copy)) {
+    const key = `${k}\u0000${JSON.stringify(v)}`;
+    if (!seen.has(key)) (seen.add(key), vals.push([k, v]));
+  }
+  let size = vals.reduce((n, [k, v]) => n + k.length + JSON.stringify(v ?? null).length, 0);
+  while (size > GONE_VALS && vals.length) {
+    const [k, v] = vals.shift()!;
+    size -= k.length + JSON.stringify(v ?? null).length;
+  }
+  g.vals = vals;
 }
-/** The values of `theirs` that saves no longer kept carried (a partial copy), if any. */
-function goneValues(g: Gone | undefined, theirs: Startup): Record<string, unknown> | null {
-  if (!g) return null;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(theirs)) if (g.fields[k]?.includes(digest(v))) out[k] = v;
-  return Object.keys(out).length ? out : null;
+/** A copy of `g` (its lists not shared), without the values unless `withValues`. */
+const copyGone = (g: Gone, withValues: boolean): Gone => ({
+  whole: [...g.whole],
+  fields: { ...g.fields },
+  ...(withValues && g.vals ? { vals: [...g.vals] } : {}),
+});
+/**
+ * What saves no longer kept carried, as partial copies (see ownBase): the values of `theirs` with one
+ * of their digests, and each value kept.
+ */
+function goneCopies(g: Gone | undefined, theirs: Startup): Record<string, unknown>[] {
+  if (!g || typeof g !== "object") return [];
+  const out: Record<string, unknown>[] = [];
+  const part: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(theirs)) if (g.fields?.[k]?.includes(digest(v))) part[k] = v;
+  if (Object.keys(part).length) out.push(part);
+  for (const kv of Array.isArray(g.vals) ? g.vals : [])
+    if (Array.isArray(kv) && typeof kv[0] === "string" && kv[1] !== undefined) out.push({ [kv[0]]: kv[1] });
+  return out;
 }
 
 const idsOf = (t: SaveTry) => [t.id, ...(Array.isArray(t.ids) ? t.ids : [])].filter((x): x is string => typeof x === "string");
@@ -300,12 +330,27 @@ function readJournal(): PendingEntry[] {
 }
 
 /**
- * Replaces this tab's entries and keeps other tabs'. `others`, when given, replaces the other tabs'
- * entries too (after this tab took them over at load). `mine(n)` gives this tab's entries keeping at
- * most n saves with no answer per company: if the browser's storage is full, fewer are kept (the
- * others as digests), then the cached company list is given up. False: not written.
+ * How much of a company's saves with no answer the journal records: at most `keep` of them (the
+ * others as digests); `legacy`: each of them whole for earlier versions too; `vals`: the values of
+ * those no longer kept (see Gone).
  */
-function writeJournal(mine: (keep: number) => PendingEntry[], others?: PendingEntry[]): boolean {
+type Fit = { keep: number; legacy: boolean; vals: boolean };
+const FITS: Fit[] = [
+  { keep: 30, legacy: true, vals: true },
+  { keep: 30, legacy: false, vals: true },
+  { keep: 30, legacy: false, vals: false },
+  { keep: 5, legacy: false, vals: false },
+  { keep: 2, legacy: false, vals: false },
+  { keep: 1, legacy: false, vals: false },
+];
+
+/**
+ * Replaces this tab's entries and keeps other tabs'. `others`, when given, replaces the other tabs'
+ * entries too (after this tab took them over at load). `mine(fit)` gives this tab's entries: if the
+ * browser's storage is full, the cached company list is given up first when it is only a cache of the
+ * server's copies (`cacheOnly`), then less is recorded (see FITS). False: not written.
+ */
+function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[] | undefined, cacheOnly: boolean): boolean {
   try {
     if (others) localStorage.removeItem(LEGACY_UNSAVED);
     else {
@@ -316,9 +361,9 @@ function writeJournal(mine: (keep: number) => PendingEntry[], others?: PendingEn
   } catch {
     others ??= [];
   }
-  const write = (keep: number) => {
+  const write = (fit: Fit) => {
     try {
-      const entries = [...others!, ...mine(keep)];
+      const entries = [...others!, ...mine(fit)];
       if (entries.length) localStorage.setItem(PENDING, JSON.stringify({ v: 2, entries }));
       else localStorage.removeItem(PENDING);
       return true;
@@ -326,11 +371,14 @@ function writeJournal(mine: (keep: number) => PendingEntry[], others?: PendingEn
       return false;
     }
   };
-  if ([30, 5, 2, 1].some(write)) return true;
-  try {
-    localStorage.removeItem(KEY); // a cache of the server's copies: rewritten when there is room again
-  } catch {}
-  return write(1);
+  if (write(FITS[0])) return true;
+  // Before this browser's companies were uploaded (or while the server cannot be reached) the list is
+  // the only copy of some of them: it stays.
+  if (cacheOnly)
+    try {
+      localStorage.removeItem(KEY); // rewritten when there is room again
+    } catch {}
+  return FITS.some(write);
 }
 
 /**
@@ -425,10 +473,7 @@ export function replayJournal(
         // Cannot tell whether it went through: where both sides changed, the server's values stay,
         // except values it holds that one of these saves carried: those are ours (see ownBase).
         const unsure = wasSent && went === null && !!srv;
-        if (unsure) {
-          const part = goneValues(tries[0]?.gone, cur);
-          from = ownBase(from, cur, [...tries.map((t) => (t.data ? normalizeStartup(t.data) : mine)), ...(part ? [part] : [])]);
-        }
+        if (unsure) from = ownBase(from, cur, [...tries.map((t) => (t.data ? normalizeStartup(t.data) : mine)), ...goneCopies(tries[0]?.gone, cur)]);
         const mineWins = !unsure && (unchanged || fresh || !srv);
         cur = normalizeStartup(mineWins ? merge3(from as Startup, mine, cur) : merge3(from as Startup, cur, mine));
       }
@@ -495,8 +540,7 @@ const attemptIds = (a: Attempt) => [a.saveId, ...(a.also ?? [])];
 const askIds = (tries: Attempt[]) => [...tries.map((a) => a.saveId), ...tries.flatMap((a) => a.also ?? [])].slice(0, 100);
 /** The copies our saves with no answer carried, as far as known (see ownBase). */
 function sentCopies(tries: Attempt[] | undefined, theirs: Startup): unknown[] {
-  const part = goneValues(tries?.[0]?.gone, theirs);
-  return [...(tries ?? []).map((a) => normalizeStartup(JSON.parse(a.body))), ...(part ? [part] : [])];
+  return [...(tries ?? []).map((a) => normalizeStartup(JSON.parse(a.body))), ...goneCopies(tries?.[0]?.gone, theirs)];
 }
 
 /** A save's copy as the top-level fields (as JSON) in which it differs from `data`, and those it lacks. */
@@ -507,18 +551,20 @@ function patchOf(a: Attempt, data: Record<string, unknown>, dataKeys: Record<str
   return { set, unset };
 }
 
-/** The journal's record of a company's saves with no answer, keeping at most `keep` (see writeJournal). */
-function recordAttempts(all: Attempt[], data: Startup, keep: number): Pick<PendingEntry, "attempts" | "vals" | "tries" | "sent" | "sentRev"> {
+/** The journal's record of a company's saves with no answer (see Fit). */
+function recordAttempts(all: Attempt[], data: Startup, fit: Fit): Pick<PendingEntry, "attempts" | "vals" | "tries" | "sent" | "sentRev"> {
   if (!all.length) return {};
+  const { keep } = fit;
   const json = JSON.stringify(data);
   const obj = data as unknown as Record<string, unknown>;
   const dataKeys = Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, JSON.stringify(v)]));
-  // Fewer kept: the first, and the latest; the others as digests on the first.
+  // Fewer kept: the first, and the latest; the others as digests (and values) on the first.
   let list = all;
-  if (all.length > keep) {
-    const first: Attempt = { ...all[0], gone: all[0].gone && { whole: [...all[0].gone.whole], fields: { ...all[0].gone.fields } } };
-    for (const a of all.slice(1, all.length - (keep - 1))) addGone(first, normalizeStartup(JSON.parse(a.body)) as unknown as Record<string, unknown>);
-    list = [first, ...all.slice(all.length - (keep - 1))].slice(0, keep);
+  if (all.length > keep || (!fit.vals && all[0].gone?.vals)) {
+    const first: Attempt = { ...all[0], gone: all[0].gone && copyGone(all[0].gone, fit.vals) };
+    for (const a of all.slice(1, Math.max(1, all.length - (keep - 1))))
+      addGone(first, normalizeStartup(JSON.parse(a.body)) as unknown as Record<string, unknown>, fit.vals);
+    list = all.length > keep ? [first, ...all.slice(all.length - (keep - 1))].slice(0, keep) : [first, ...all.slice(1)];
   }
   const vals: unknown[] = [];
   const index = new Map<string, number>();
@@ -536,12 +582,13 @@ function recordAttempts(all: Attempt[], data: Startup, keep: number): Pick<Pendi
     if (unset.length) rec.unset = unset;
     return rec;
   });
-  // For earlier versions (which read a try without a copy as carrying exactly `data`): the saves that
-  // carried exactly `data`, and the first one whole.
+  // For earlier versions (which read a try without a copy as carrying exactly `data`): each save, whole
+  // (`legacy`); else, to take less room, the saves that carried exactly `data` and the first one whole.
   const tries: SaveTry[] = [];
   list.forEach((a, i) => {
-    if (a.body === json) tries.push({ id: a.saveId, rev: a.rev });
-    else if (i === 0) tries.push({ id: a.saveId, rev: a.rev, data: JSON.parse(a.body) as Startup });
+    const ids = a.also?.length ? { ids: a.also } : {};
+    if (a.body === json) tries.push({ id: a.saveId, ...ids, rev: a.rev });
+    else if (fit.legacy || i === 0) tries.push({ id: a.saveId, ...ids, rev: a.rev, data: JSON.parse(a.body) as Startup });
   });
   const last = list[list.length - 1];
   return { attempts, vals, tries, ...(last.body === json ? { sent: true, sentRev: last.rev } : {}) };
@@ -600,7 +647,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       at: editedAt.current.get(id) ?? now,
       id,
     });
-    const entries = (keep: number) => {
+    const entries = (fit: Fit) => {
       const out: PendingEntry[] = [];
       for (const [id, base] of pending.current) {
         const data = latest.current.find((x) => x.id === id);
@@ -608,12 +655,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // Saves that may go (or have gone) through without this page seeing the answer.
         const fl = inflight.current.get(id);
         const attempts = [...(unsure.current.get(id) ?? []), ...(fl ? [fl] : [])];
-        out.push({ ...stamp(id), ...recordAttempts(attempts, data, keep), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
+        out.push({ ...stamp(id), ...recordAttempts(attempts, data, fit), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
       }
       for (const id of pendingDel.current) out.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null });
       return out;
     };
-    if (!writeJournal(entries, others))
+    let cacheOnly = false;
+    try {
+      cacheOnly = !degraded.current && !!localStorage.getItem(SYNCED);
+    } catch {}
+    if (!writeJournal(entries, others, cacheOnly))
       setSyncError("This browser's storage is full: keep this tab open until your changes are saved.");
     // Revisions as confirmed so far (also after a save, which changes no company here): an offline
     // deletion later applies only to the copy that was seen.
@@ -840,8 +891,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (twin) twin.also = [...(twin.also ?? []), attempt.saveId].slice(-10);
         else if (list.length < 30) unsure.current.set(id, [...list, attempt]);
         else {
-          // The one dropped is remembered by digests (see Gone).
-          addGone(list[0], normalizeStartup(JSON.parse(list[1].body)) as unknown as Record<string, unknown>);
+          // The one dropped is remembered by digests and values (see Gone).
+          addGone(list[0], normalizeStartup(JSON.parse(list[1].body)) as unknown as Record<string, unknown>, true);
           unsure.current.set(id, [list[0], ...list.slice(2), attempt]);
         }
       };
