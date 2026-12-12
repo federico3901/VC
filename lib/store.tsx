@@ -406,17 +406,39 @@ function readGoneMade(now: number): Record<string, number> {
   } catch {}
   return out;
 }
+// GONE_MADE marks dropped because the company reached the server after all (a confirmed save, or the
+// server's copy): mark -> when dropped. Work never sent on a copy holding one was made on a company the
+// server had: it no longer re-creates it once deleted (see replayJournal). Kept KEEP_DAYS; earlier
+// versions do not read it.
+const UP_MADE = `${KEY}.upmade`;
+function readUpMade(now: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  try {
+    const j = JSON.parse(localStorage.getItem(UP_MADE) || "{}");
+    if (j && typeof j === "object" && !Array.isArray(j))
+      for (const [k, v] of Object.entries(j)) if (typeof v === "number" && now - v < KEEP_DAYS * 86_400_000) out[k] = v;
+  } catch {}
+  return out;
+}
 function noteGoneMade(m: string[], now: number, drop = false) {
   if (!m.length) return;
   const g = readGoneMade(now);
   if (drop && !m.some((x) => x in g)) return;
+  const up = readUpMade(now);
   for (const x of m) {
-    if (drop) delete g[x];
-    else g[x] = now;
+    if (drop) {
+      if (x in g) up[x] = now;
+      delete g[x];
+    } else {
+      g[x] = now;
+      delete up[x];
+    }
   }
   try {
     if (Object.keys(g).length) localStorage.setItem(GONE_MADE, JSON.stringify(g));
     else localStorage.removeItem(GONE_MADE);
+    if (Object.keys(up).length) localStorage.setItem(UP_MADE, JSON.stringify(up));
+    else localStorage.removeItem(UP_MADE);
   } catch {}
 }
 
@@ -870,13 +892,16 @@ export function replayJournal(
   ours: Iterable<string> = [],
   replayed?: Map<string, string>,
   goneMade?: Set<string>,
+  upMade?: Set<string>,
 ) {
   let list = [...start];
   // Per company saved: the work's newest time, the entries it took over, and when each part was typed.
   const saves = new Map<string, { base: Startup | null; rev: number | null; at?: string; took: Took[]; times: FieldTimes }>();
   const deletes = new Map<string, number>();
   const age = (e: PendingEntry) => now - (Date.parse(e.at ?? "") || now);
-  const known = [...server, ...list];
+  // (With the companies created here that this load brings back: work made on a copy of one goes there.)
+  const made = entries.filter((e) => e.kind === "save" && !e.base && e.rev == null && !!e.data && !server.some((x) => x.id === e.id) && !list.some((x) => x.id === e.id));
+  const known = [...server, ...list, ...made.map((e) => normalizeStartup(e.data))];
   const byAt = (a: PendingEntry, b: PendingEntry) => (a.at ?? "").localeCompare(b.at ?? "");
   const taken = new Set([...server.map((x) => x.id), ...list.map((x) => x.id), ...entries.map((e) => e.id), ...reserved]);
   const { byId, homed } = homeAll([...entries].sort(byAt), known, taken, new Set(ours));
@@ -979,12 +1004,14 @@ export function replayJournal(
       } else if (!cur) {
         // Deleted meanwhile: re-created by recent work, or by a company created here; not by old work,
         // nor when a save of it may have gone through before the deletion. Old work never sent on a
-        // copy of a company created here and deleted before it reached the server (goneMade) does.
+        // copy of a company created here and deleted before it reached the server (goneMade) does,
+        // unless that copy has a mark of one that reached it after all (upMade: see UP_MADE).
         const neverUp =
           !!e.base &&
           !!goneMade?.size &&
           unsent(e) &&
           marks(e.base).some((m) => goneMade.has(m)) &&
+          !marks(e.base).some((m) => upMade?.has(m)) &&
           !server.some((x) => sameNote(e.base, x)) &&
           !es.some((x) => triesOf(x).some((t) => idsOf(t).some((i) => landed?.has(i))));
         if (e.base && !neverUp && (!fresh || (wasSent && went === null))) continue;
@@ -1253,6 +1280,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const saving = useRef(new Set<string>()); // ids with a save or delete on its way (one at a time per id)
   const inflight = useRef(new Map<string, Attempt>()); // the save on its way, per id
   const unsure = useRef(new Map<string, Attempt[]>()); // saves that failed with no answer: they may have gone through
+  const settledTries = useRef(new WeakSet<Attempt>()); // saves on their way that a replayed copy settles (see rebased)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saves = useRef(0); // counts saves, so a refresh can tell its snapshot predates one
   const unloading = useRef(false); // the page is going away: send what is left with keepalive
@@ -1322,14 +1350,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (w && rebased(id, w, (taken ??= readTaken(Date.now())))) {
           pending.current.set(id, w.data);
           rebasedTo.current.set(id, w.data);
-          // Its saves with no answer so far carried no newer copy than that one: settled by it.
+          // Its saves with no answer so far, and the one on its way, carried no newer copy than that
+          // one: settled by it.
           unsure.current.delete(id);
+          const going = inflight.current.get(id);
+          if (going) settledTries.current.add(going);
         }
         written.current.set(id, { at: editedAt.current.get(id) ?? now, data });
         const base = pending.current.get(id) ?? null;
         // Saves that may go (or have gone) through without this page seeing the answer.
         const fl = inflight.current.get(id);
-        const attempts = [...(unsure.current.get(id) ?? []), ...(fl ? [fl] : [])];
+        const attempts = [...(unsure.current.get(id) ?? []), ...(fl && !settledTries.current.has(fl) ? [fl] : [])];
         const fa = fieldAt.current.get(id);
         const tk = tookOver.current.get(id);
         out.push({
@@ -1529,7 +1560,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               goneMade = new Set(Object.keys(readGoneMade(now)));
             }
           }
-          const r = replayJournal(replay.map(moveWith), list, server, json.revs, now, landed, journal.map((e) => e.id), renamed.values(), replayedAs, goneMade);
+          const upMade = new Set(Object.keys(readUpMade(now)));
+          const r = replayJournal(replay.map(moveWith), list, server, json.revs, now, landed, journal.map((e) => e.id), renamed.values(), replayedAs, goneMade, upMade);
           list = r.list;
           // A company this load saves as new is on the server once that save is confirmed (see GONE_MADE).
           for (const [id, s] of r.saves)
@@ -1879,6 +1911,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // the server copy settles it. The same copy sent again counts once; at most 30 different ones
       // (the first, and the latest).
       const maybe = () => {
+        if (settledTries.current.has(attempt)) return; // a replayed copy settled it (see persist)
         const list = unsure.current.get(id) ?? [];
         const twin = list.find((a) => a.body === attempt.body);
         if (twin) twin.also = [...(twin.also ?? []), attempt.saveId].slice(-10);
