@@ -82,14 +82,15 @@ const nameOf = (x: Json): string | null => {
 };
 /**
  * Rows of `side` with an identity derived from content ("c…", i.e. saved without a rid) that is not in
- * `base`, while a row of `base` with the same name is missing from `side`: an older version of the app
+ * `base`, while a row of `base` with the same name and also such an identity is missing from `side`: an older version of the app
  * edited that row (changing its content, so its derived identity). Matched to it when the name is
  * unique among such rows on both sides; it then takes the original row's rid.
  */
 function byName(base: Entry[], side: Entry[]): Entry[] {
   const inBase = new Set(base.map(([id]) => id));
   const inSide = new Set(side.map(([id]) => id));
-  const lostB = base.filter(([id]) => !inSide.has(id));
+  // A row with a random rid keeps it in every version (rows are edited in place): missing means deleted.
+  const lostB = base.filter(([id]) => !inSide.has(id) && id.startsWith("c"));
   const newS = side.filter(([id]) => !inBase.has(id) && id.startsWith("c"));
   if (!lostB.length || !newS.length) return side;
   const count = (list: Entry[], k: string) => list.filter(([, v]) => nameOf(v) === k).length;
@@ -124,20 +125,43 @@ export function ownBase(base: Json, theirs: Json, sent: Json[]): Json {
   }
   const b = Array.isArray(base) ? base : base === undefined || base === null ? [] : null;
   const lists = sent.filter((x): x is Json[] => Array.isArray(x));
-  if (!b || !Array.isArray(theirs)) return base;
+  if (!b || !Array.isArray(theirs) || !lists.length) return base;
+  const has = (l: Json[], v: Json) => l.some((x) => same(x, v));
   const ids = identities([b, theirs, ...lists]);
-  if (!ids) return base;
+  if (!ids) {
+    // Plain values (sectors, thesis lines): one the server has that a save carried was added by us;
+    // one the server lacks that a save had removed was removed by us.
+    if (![...b, ...theirs, ...lists.flat()].every(isPrimitive)) return base;
+    const out = b.filter((v) => has(theirs, v) || !lists.some((l) => !has(l, v)));
+    for (const v of theirs) if (!has(out, v) && lists.some((l) => has(l, v))) out.push(v);
+    return out;
+  }
   const sentById = new Map<string, Json[]>();
   lists.forEach((l, n) => l.forEach((x, i) => sentById.set(ids[n + 2][i], [...(sentById.get(ids[n + 2][i]) ?? []), x])));
   const T = new Map(entries(theirs, ids[1]));
-  const out: Entry[] = entries(b, ids[0]).map(([id, x]) => [id, T.has(id) ? ownBase(x, T.get(id), sentById.get(id) ?? []) : x]);
-  // Rows our saves added (in the server copy, so one went through), placed as there.
+  // Items the server lacks and one of our saves had removed: removed by us.
+  const removedByUs = (id: string) => lists.some((_, n) => !ids[n + 2].includes(id));
+  const out: Entry[] = entries(b, ids[0])
+    .filter(([id]) => T.has(id) || !removedByUs(id))
+    .map(([id, x]) => [id, T.has(id) ? ownBase(x, T.get(id), sentById.get(id) ?? []) : x]);
+  // Items our saves added (in the server copy, so one went through), placed as there.
   theirs.forEach((t, i) => {
     const id = ids[1][i];
     if (out.some(([x]) => x === id) || !sentById.has(id)) return;
+    const v = ownBase(undefined, t, sentById.get(id)!);
+    if (v === undefined) return; // nothing of it is known to be ours
     const prev = ids[1].slice(0, i).reverse().find((x) => out.some(([y]) => y === x));
-    out.splice(prev ? out.findIndex(([y]) => y === prev) + 1 : 0, 0, [id, ownBase(undefined, t, sentById.get(id)!)]);
+    out.splice(prev ? out.findIndex(([y]) => y === prev) + 1 : 0, 0, [id, v]);
   });
+  // The server's order, if one of our saves carried it: ours.
+  const inOut = new Set(out.map(([id]) => id));
+  const shared = (l: string[]) => l.filter((id) => inOut.has(id) && T.has(id));
+  const order = shared(ids[1]);
+  if (!same(order, shared(out.map(([id]) => id))) && lists.some((_, n) => same(shared(ids[n + 2]), order))) {
+    const slots = out.map(([id], i) => (T.has(id) ? i : -1)).filter((i) => i >= 0);
+    const byId = new Map(out);
+    order.forEach((id, k) => (out[slots[k]] = [id, byId.get(id)]));
+  }
   return out.map(([, x]) => x);
 }
 

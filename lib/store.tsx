@@ -13,7 +13,7 @@ import { usePathname } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { merge3, ownBase, same } from "./merge";
 import { emptyStartup, normalizeStartup } from "./model";
-import { withRowIds } from "./rowid";
+import { canon, withRowIds } from "./rowid";
 import { withStageHistory } from "./process";
 import { sampleStartups } from "./sample";
 import type { Startup } from "./types";
@@ -94,7 +94,12 @@ export interface PendingEntry {
   rev?: number | null; // its server revision (null: unknown, e.g. created here or made offline)
   // Saves of this company that may have gone through without this page seeing the answer (on their
   // way when this was written, or failed with no answer), oldest first: the save's id (the server keeps
-  // a receipt of applied saves), the revision it was based on, and the copy it carried if not `data`.
+  // a receipt of applied saves), the revision it was based on, and the copy it carried: `data` with the
+  // top-level fields `set` (as indexes into `vals`, which holds each different value once) and
+  // without those in `unset`.
+  attempts?: AttemptRecord[];
+  vals?: unknown[];
+  // The same for versions before `attempts` (still written for them: whole copies, fewer of them).
   tries?: SaveTry[];
   // Earlier formats: one save on its way (exactly `data`, or `sentData`).
   sent?: boolean;
@@ -107,13 +112,58 @@ export interface SaveTry {
   id?: string;
   ids?: string[]; // other saves that carried the same copy
   rev: number | null;
-  data?: Startup; // the copy it carried, if not the entry's `data` (whole: earlier format)
-  set?: Record<string, unknown>; // or: the entry's `data` with these top-level fields…
+  data?: Startup; // the copy it carried, if not the entry's `data`
+  set?: Record<string, unknown>; // or (format of one earlier version): `data` with these top-level fields…
   unset?: string[]; // …and without these
+  gone?: Gone;
+}
+
+export interface AttemptRecord {
+  id: string;
+  ids?: string[];
+  rev: number | null;
+  set?: Record<string, number>;
+  unset?: string[];
+  gone?: Gone;
+}
+
+/**
+ * Saves with no answer that were no longer kept (too many): digests of the copies they carried, and
+ * of each of their top-level field values. A server copy, or field value, with one of these digests
+ * came from one of our saves.
+ */
+export interface Gone {
+  whole: string[];
+  fields: Record<string, string[]>;
+}
+const digest = (v: unknown) => fingerprint(JSON.stringify(canon(v)));
+function addGone(into: { gone?: Gone }, copy: Record<string, unknown>) {
+  const g = (into.gone ??= { whole: [], fields: {} });
+  const add = (list: string[], d: string) => (list.includes(d) ? list : [...list, d].slice(-50));
+  g.whole = add(g.whole, digest(copy));
+  for (const [k, v] of Object.entries(copy)) g.fields[k] = add(g.fields[k] ?? [], digest(v));
+}
+/** The values of `theirs` that saves no longer kept carried (a partial copy), if any. */
+function goneValues(g: Gone | undefined, theirs: Startup): Record<string, unknown> | null {
+  if (!g) return null;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(theirs)) if (g.fields[k]?.includes(digest(v))) out[k] = v;
+  return Object.keys(out).length ? out : null;
 }
 
 const idsOf = (t: SaveTry) => [t.id, ...(Array.isArray(t.ids) ? t.ids : [])].filter((x): x is string => typeof x === "string");
 const triesOf = (e: PendingEntry): SaveTry[] => {
+  if (Array.isArray(e.attempts) && e.data) {
+    const vals = Array.isArray(e.vals) ? e.vals : [];
+    return e.attempts
+      .filter((a) => !!a && typeof a === "object")
+      .map((a) => {
+        const data: Record<string, unknown> = { ...e.data };
+        for (const [k, i] of Object.entries(a.set ?? {})) data[k] = vals[i];
+        for (const k of a.unset ?? []) delete data[k];
+        return { id: a.id, ids: a.ids, rev: a.rev ?? null, data: data as unknown as Startup, gone: a.gone };
+      });
+  }
   if (!Array.isArray(e.tries)) return e.sent || e.sentId ? [{ id: e.sentId, rev: e.sentRev ?? null, data: e.sentData }] : [];
   return e.tries
     .filter((t) => !!t && typeof t === "object")
@@ -251,9 +301,11 @@ function readJournal(): PendingEntry[] {
 
 /**
  * Replaces this tab's entries and keeps other tabs'. `others`, when given, replaces the other tabs'
- * entries too (after this tab took them over at load).
+ * entries too (after this tab took them over at load). `mine(n)` gives this tab's entries keeping at
+ * most n saves with no answer per company: if the browser's storage is full, fewer are kept (the
+ * others as digests), then the cached company list is given up. False: not written.
  */
-function writeJournal(mine: PendingEntry[], others?: PendingEntry[]) {
+function writeJournal(mine: (keep: number) => PendingEntry[], others?: PendingEntry[]): boolean {
   try {
     if (others) localStorage.removeItem(LEGACY_UNSAVED);
     else {
@@ -261,10 +313,24 @@ function writeJournal(mine: PendingEntry[], others?: PendingEntry[]) {
       const j = raw ? JSON.parse(raw) : null;
       others = j && Array.isArray(j.entries) ? (j.entries as PendingEntry[]).filter((e) => e && e.tab !== thisTab()) : [];
     }
-    const entries = [...others, ...mine];
-    if (entries.length) localStorage.setItem(PENDING, JSON.stringify({ v: 2, entries }));
-    else localStorage.removeItem(PENDING);
+  } catch {
+    others ??= [];
+  }
+  const write = (keep: number) => {
+    try {
+      const entries = [...others!, ...mine(keep)];
+      if (entries.length) localStorage.setItem(PENDING, JSON.stringify({ v: 2, entries }));
+      else localStorage.removeItem(PENDING);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if ([30, 5, 2, 1].some(write)) return true;
+  try {
+    localStorage.removeItem(KEY); // a cache of the server's copies: rewritten when there is room again
   } catch {}
+  return write(1);
 }
 
 /**
@@ -331,6 +397,11 @@ export function replayJournal(
           break;
         }
       }
+      // One of those no longer kept (only digests left) carried exactly the server copy.
+      if (went === null && srv && tries[0]?.gone?.whole.includes(digest(srv))) {
+        went = true;
+        sentCopy = srv;
+      }
       // Still at the revision every one of them was based on: none went through.
       if (went === null && wasSent && srv && tries.every((t) => t.rev != null && srvRev === t.rev)) went = false;
       if (went === true) {
@@ -354,7 +425,10 @@ export function replayJournal(
         // Cannot tell whether it went through: where both sides changed, the server's values stay,
         // except values it holds that one of these saves carried: those are ours (see ownBase).
         const unsure = wasSent && went === null && !!srv;
-        if (unsure) from = ownBase(from, cur, tries.map((t) => (t.data ? normalizeStartup(t.data) : mine)));
+        if (unsure) {
+          const part = goneValues(tries[0]?.gone, cur);
+          from = ownBase(from, cur, [...tries.map((t) => (t.data ? normalizeStartup(t.data) : mine)), ...(part ? [part] : [])]);
+        }
         const mineWins = !unsure && (unchanged || fresh || !srv);
         cur = normalizeStartup(mineWins ? merge3(from as Startup, mine, cur) : merge3(from as Startup, cur, mine));
       }
@@ -390,6 +464,7 @@ function settle(tries: Attempt[] | undefined, theirs: Startup, receipts?: Set<st
     const copy = normalizeStartup(JSON.parse(a.body));
     if (same(copy, theirs)) return { landed: copy, unsureOnly: false };
   }
+  if (tries[0].gone?.whole.includes(digest(theirs))) return { landed: theirs, unsureOnly: false };
   return { landed: null, unsureOnly: true };
 }
 
@@ -413,19 +488,63 @@ const withIds = (prev: Startup | undefined, next: Startup) => withRowIds(next, p
 
 // A save: its id, the revision it was based on, the copy it carried; `also`: later saves of the same
 // copy (with no answer either); `keys`: that copy's top-level fields as JSON (for the journal).
-type Attempt = { saveId: string; rev: number | null; body: string; also?: string[]; keys?: Record<string, string> };
+// `gone` (on the first): saves no longer kept (see Gone).
+type Attempt = { saveId: string; rev: number | null; body: string; also?: string[]; keys?: Record<string, string>; gone?: Gone };
 const attemptIds = (a: Attempt) => [a.saveId, ...(a.also ?? [])];
 /** The ids to ask receipts for, at most 100: each save's own id first (the server reads 100). */
 const askIds = (tries: Attempt[]) => [...tries.map((a) => a.saveId), ...tries.flatMap((a) => a.also ?? [])].slice(0, 100);
-const sentCopies = (tries: Attempt[] | undefined) => (tries ?? []).map((a) => normalizeStartup(JSON.parse(a.body)));
+/** The copies our saves with no answer carried, as far as known (see ownBase). */
+function sentCopies(tries: Attempt[] | undefined, theirs: Startup): unknown[] {
+  const part = goneValues(tries?.[0]?.gone, theirs);
+  return [...(tries ?? []).map((a) => normalizeStartup(JSON.parse(a.body))), ...(part ? [part] : [])];
+}
 
-/** A save's copy as the top-level fields in which it differs from `data` (keeps the journal small). */
-function patchOf(a: Attempt, data: Record<string, unknown>, dataKeys: Record<string, string>): Pick<SaveTry, "set" | "unset"> {
+/** A save's copy as the top-level fields (as JSON) in which it differs from `data`, and those it lacks. */
+function patchOf(a: Attempt, data: Record<string, unknown>, dataKeys: Record<string, string>) {
   a.keys ??= Object.fromEntries(Object.entries(JSON.parse(a.body) as Record<string, unknown>).map(([k, v]) => [k, JSON.stringify(v)]));
-  const set: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(a.keys)) if (dataKeys[k] !== v) set[k] = JSON.parse(v);
+  const set = Object.entries(a.keys).filter(([k, v]) => dataKeys[k] !== v);
   const unset = Object.keys(data).filter((k) => !(k in a.keys!));
-  return { ...(Object.keys(set).length ? { set } : {}), ...(unset.length ? { unset } : {}) };
+  return { set, unset };
+}
+
+/** The journal's record of a company's saves with no answer, keeping at most `keep` (see writeJournal). */
+function recordAttempts(all: Attempt[], data: Startup, keep: number): Pick<PendingEntry, "attempts" | "vals" | "tries" | "sent" | "sentRev"> {
+  if (!all.length) return {};
+  const json = JSON.stringify(data);
+  const obj = data as unknown as Record<string, unknown>;
+  const dataKeys = Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, JSON.stringify(v)]));
+  // Fewer kept: the first, and the latest; the others as digests on the first.
+  let list = all;
+  if (all.length > keep) {
+    const first: Attempt = { ...all[0], gone: all[0].gone && { whole: [...all[0].gone.whole], fields: { ...all[0].gone.fields } } };
+    for (const a of all.slice(1, all.length - (keep - 1))) addGone(first, normalizeStartup(JSON.parse(a.body)) as unknown as Record<string, unknown>);
+    list = [first, ...all.slice(all.length - (keep - 1))].slice(0, keep);
+  }
+  const vals: unknown[] = [];
+  const index = new Map<string, number>();
+  const attempts: AttemptRecord[] = list.map((a) => {
+    const rec: AttemptRecord = { id: a.saveId, ...(a.also?.length ? { ids: a.also } : {}), rev: a.rev, ...(a.gone ? { gone: a.gone } : {}) };
+    if (a.body === json) return rec;
+    const { set, unset } = patchOf(a, obj, dataKeys);
+    if (set.length)
+      rec.set = Object.fromEntries(
+        set.map(([k, v]) => {
+          if (!index.has(v)) index.set(v, vals.push(JSON.parse(v)) - 1);
+          return [k, index.get(v)!];
+        }),
+      );
+    if (unset.length) rec.unset = unset;
+    return rec;
+  });
+  // For earlier versions (which read a try without a copy as carrying exactly `data`): the saves that
+  // carried exactly `data`, and the first one whole.
+  const tries: SaveTry[] = [];
+  list.forEach((a, i) => {
+    if (a.body === json) tries.push({ id: a.saveId, rev: a.rev });
+    else if (i === 0) tries.push({ id: a.saveId, rev: a.rev, data: JSON.parse(a.body) as Startup });
+  });
+  const last = list[list.length - 1];
+  return { attempts, vals, tries, ...(last.body === json ? { sent: true, sentRev: last.rev } : {}) };
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
@@ -481,28 +600,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       at: editedAt.current.get(id) ?? now,
       id,
     });
-    const entries: PendingEntry[] = [];
-    for (const [id, base] of pending.current) {
-      const data = latest.current.find((x) => x.id === id);
-      if (!data) continue;
-      // Saves that may go (or have gone) through without this page seeing the answer.
-      const fl = inflight.current.get(id);
-      const attempts = [...(unsure.current.get(id) ?? []), ...(fl ? [fl] : [])];
-      const json = JSON.stringify(data);
-      const obj = data as unknown as Record<string, unknown>;
-      let dataKeys: Record<string, string> | null = null;
-      const tries: SaveTry[] = attempts.map((a) => ({
-        id: a.saveId,
-        ...(a.also?.length ? { ids: a.also } : {}),
-        rev: a.rev,
-        ...(a.body === json ? {} : patchOf(a, obj, (dataKeys ??= Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, JSON.stringify(v)]))))),
-      }));
-      const last = attempts[attempts.length - 1];
-      const legacy = last && last.body === json ? { sent: true, sentRev: last.rev } : {}; // read by earlier versions
-      entries.push({ ...stamp(id), ...legacy, ...(tries.length ? { tries } : {}), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
-    }
-    for (const id of pendingDel.current) entries.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null });
-    writeJournal(entries, others);
+    const entries = (keep: number) => {
+      const out: PendingEntry[] = [];
+      for (const [id, base] of pending.current) {
+        const data = latest.current.find((x) => x.id === id);
+        if (!data) continue;
+        // Saves that may go (or have gone) through without this page seeing the answer.
+        const fl = inflight.current.get(id);
+        const attempts = [...(unsure.current.get(id) ?? []), ...(fl ? [fl] : [])];
+        out.push({ ...stamp(id), ...recordAttempts(attempts, data, keep), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
+      }
+      for (const id of pendingDel.current) out.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null });
+      return out;
+    };
+    if (!writeJournal(entries, others))
+      setSyncError("This browser's storage is full: keep this tab open until your changes are saved.");
     // Revisions as confirmed so far (also after a save, which changes no company here): an offline
     // deletion later applies only to the copy that was seen.
     if (backendRef.current === "supabase") cacheRevs(latest.current, revs.current);
@@ -684,7 +796,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const { landed, unsureOnly } = settle(triesFor.get(theirs.id), theirs, receipts);
           const base = landed ?? parse(baseOf.get(theirs.id)) ?? normalizeStartup(emptyStartup(theirs.id, next[i].name));
           next[i] = normalizeStartup(
-            unsureOnly ? merge3(ownBase(base, theirs, sentCopies(triesFor.get(theirs.id))) as Startup, theirs, next[i]) : merge3(base, next[i], theirs),
+            unsureOnly ? merge3(ownBase(base, theirs, sentCopies(triesFor.get(theirs.id), theirs)) as Startup, theirs, next[i]) : merge3(base, next[i], theirs),
           );
           // The unsaved work now starts from their copy (idempotent: React may run this twice). Earlier
           // saves with no answer are settled by it: either in it, or refused (based on an older revision).
@@ -726,7 +838,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const list = unsure.current.get(id) ?? [];
         const twin = list.find((a) => a.body === attempt.body);
         if (twin) twin.also = [...(twin.also ?? []), attempt.saveId].slice(-10);
-        else unsure.current.set(id, list.length >= 30 ? [list[0], ...list.slice(-28), attempt] : [...list, attempt]);
+        else if (list.length < 30) unsure.current.set(id, [...list, attempt]);
+        else {
+          // The one dropped is remembered by digests (see Gone).
+          addGone(list[0], normalizeStartup(JSON.parse(list[1].body)) as unknown as Record<string, unknown>);
+          unsure.current.set(id, [list[0], ...list.slice(2), attempt]);
+        }
       };
       let res: Response;
       let json: { rev?: number; error?: string; conflict?: boolean; data?: unknown };
@@ -773,7 +890,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!mine) return; // deleted here meanwhile
       // Created on both sides at once: what each side filled in is kept (this browser wins ties).
       const from = landed ?? (base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs);
-      const merged = normalizeStartup(unsureOnly ? merge3(ownBase(from, theirs, sentCopies(tries)) as Startup, theirs, mine) : merge3(from, mine, theirs));
+      const merged = normalizeStartup(unsureOnly ? merge3(ownBase(from, theirs, sentCopies(tries, theirs)) as Startup, theirs, mine) : merge3(from, mine, theirs));
       if (typeof json.rev === "number") revs.current.set(id, json.rev);
       else revs.current.delete(id);
       bases.current.set(id, JSON.stringify(theirs));
@@ -784,7 +901,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       unsure.current.delete(id);
       latest.current = latest.current.map((x) => (x.id === id ? merged : x));
-      setStartups((all) => all.map((x) => (x.id === id ? merged : x)));
+      // An update made here but not yet rendered (e.g. a Notion sync) is merged in, not replaced.
+      setStartups((all) => all.map((x) => (x.id !== id ? x : x === mine ? merged : normalizeStartup(merge3(mine, x, merged)))));
       if (same(merged, theirs)) return; // nothing of ours left to save
       s = merged;
     }
@@ -1029,7 +1147,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const prev = all.find((x) => x.id === s.id);
         // Built from an older copy: what changed here meanwhile (by hand, a teammate, Claude) wins;
         // this save only adds what it changed and nobody else did.
-        const mine = basedOn && prev && JSON.stringify(prev) !== JSON.stringify(basedOn) ? normalizeStartup(merge3(basedOn, prev, s)) : s;
+        // Rows it added get their identity first (a random one, not one derived from their content).
+        const mine = basedOn && prev && JSON.stringify(prev) !== JSON.stringify(basedOn) ? normalizeStartup(merge3(basedOn, prev, withIds(prev, s))) : s;
         const next = withIds(prev, withStageHistory(prev, mine));
         return prev ? all.map((x) => (x.id === s.id ? next : x)) : [next, ...all];
       });
