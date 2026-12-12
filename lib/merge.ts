@@ -24,11 +24,18 @@ export const same = (a: Json, b: Json) => a === b || JSON.stringify(canon(a)) ==
 const isPrimitive = (v: Json) => v === null || ["string", "number", "boolean"].includes(typeof v);
 const keyed = (v: Json, field: string): v is Item[] => Array.isArray(v) && v.every((x) => isObj(x) && typeof x[field] === "string");
 
-export function merge3<T>(base: T, mine: T, theirs: T): T {
-  return mergeValue(base, mine, theirs) as T;
+/**
+ * Where both sides changed the same value: true when theirs is to win there instead of mine. `path`
+ * names the value: the keys of the objects and the identities of the list items (see identities)
+ * leading to it, as changedPaths gives them.
+ */
+export type TheirsWins = (path: string[]) => boolean;
+
+export function merge3<T>(base: T, mine: T, theirs: T, theirsWins?: TheirsWins): T {
+  return mergeValue(base, mine, theirs, [], theirsWins) as T;
 }
 
-function mergeValue(base: Json, mine: Json, theirs: Json): Json {
+function mergeValue(base: Json, mine: Json, theirs: Json, path: string[] = [], pick?: TheirsWins): Json {
   if (same(mine, theirs)) return mine;
   if (same(mine, base)) return theirs; // only they changed it
   if (same(theirs, base)) return mine; // only I changed it
@@ -36,7 +43,7 @@ function mergeValue(base: Json, mine: Json, theirs: Json): Json {
     const b = isObj(base) ? base : {};
     const out: Item = {};
     for (const k of new Set([...Object.keys(mine), ...Object.keys(theirs)])) {
-      const v = mergeValue(b[k], mine[k], theirs[k]);
+      const v = mergeValue(b[k], mine[k], theirs[k], pick ? [...path, k] : path, pick);
       if (v !== undefined) out[k] = v;
     }
     return out;
@@ -52,12 +59,39 @@ function mergeValue(base: Json, mine: Json, theirs: Json): Json {
         const side = (list: Json[], i: number) => (rows ? byName(eb, entries(list, ids[i])) : entries(list, ids[i]));
         // Key metrics (by key): a 0 there was set on purpose (templates and new rows are empty).
         const byKey = ids.kind === "field" && ![b, mine, theirs].every((l) => keyed(l, "id"));
-        return mergeItems(eb, side(mine, 1), side(theirs, 2), !byKey);
+        return mergeItems(eb, side(mine, 1), side(theirs, 2), !byKey, path, pick);
       }
       if ([...b, ...mine, ...theirs].every(isPrimitive)) return mergeSet(b, mine, theirs);
     }
   }
-  return mine; // both changed the same value: keep this browser's
+  return pick?.(path) ? theirs : mine; // both changed the same value: keep this browser's
+}
+
+/**
+ * Where `b` differs from `a`, at the places merge3 tells apart (see TheirsWins): a key of an object,
+ * an item of a list with identities (added, removed or changed in it), else the whole value (a list
+ * only reordered included).
+ */
+export function changedPaths(a: Json, b: Json, path: string[] = [], out: string[][] = []): string[][] {
+  if (same(a, b)) return out;
+  if (isObj(a) && isObj(b)) {
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) changedPaths(a[k], b[k], [...path, k], out);
+    return out;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const ids = identities([a, b]);
+    if (ids) {
+      const A = new Map(entries(a, ids[0]));
+      const B = new Map(entries(b, ids[1]));
+      const n = out.length;
+      for (const id of new Set([...A.keys(), ...B.keys()]))
+        if (!A.has(id) || !B.has(id)) out.push([...path, id]);
+        else changedPaths(A.get(id), B.get(id), [...path, id], out);
+      if (out.length > n) return out;
+    }
+  }
+  out.push(path);
+  return out;
 }
 
 /**
@@ -224,14 +258,14 @@ const withoutRid = (v: Json): Json => {
 };
 
 /** Items with an identity: merged one by one (see the header). */
-function mergeItems(base: Entry[], mine: Entry[], theirs: Entry[], zeros: boolean): Json[] {
+function mergeItems(base: Entry[], mine: Entry[], theirs: Entry[], zeros: boolean, path: string[] = [], pick?: TheirsWins): Json[] {
   const B = new Map(base);
   const M = new Map(mine);
   const T = new Map(theirs);
   const kept = new Map<string, Json>();
   for (const [id, m] of mine) {
     const b = B.get(id);
-    if (T.has(id)) kept.set(id, mergeValue(B.has(id) ? b : blankBase(m, T.get(id), zeros), m, T.get(id)));
+    if (T.has(id)) kept.set(id, mergeValue(B.has(id) ? b : blankBase(m, T.get(id), zeros), m, T.get(id), pick ? [...path, id] : path, pick));
     else if (!B.has(id) || !same(m, b)) kept.set(id, m); // I added it, or changed it after they removed it
     // else: they removed it and I did not touch it → dropped
   }
