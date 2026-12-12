@@ -963,6 +963,7 @@ export function replayJournal(
     let at: string | undefined;
     let applied = false;
     const took: Took[] = [];
+    const skipped: PendingEntry[] = [];
     for (const e of apply.work) {
       if (e.kind !== "save" || !e.data) continue;
       const mine = normalizeStartup(e.data);
@@ -1014,7 +1015,10 @@ export function replayJournal(
           !marks(e.base).some((m) => upMade?.has(m)) &&
           !server.some((x) => sameNote(e.base, x)) &&
           !es.some((x) => triesOf(x).some((t) => idsOf(t).some((i) => landed?.has(i))));
-        if (e.base && !neverUp && (!fresh || (wasSent && went === null))) continue;
+        if (e.base && !neverUp && (!fresh || (wasSent && went === null))) {
+          skipped.push(e);
+          continue;
+        }
         cur = mine;
         noteTimes(times, e, mine);
       } else {
@@ -1031,6 +1035,18 @@ export function replayJournal(
       took.push(tookOf(e));
       applied = true;
     }
+    // Work left out above only because the company was gone, when later work of this load brought it
+    // back (a copy with its notes): it goes there, as it would have had it been made after that work.
+    if (cur && skipped.length)
+      for (const e of skipped) {
+        const mine = normalizeStartup(e.data);
+        const own = new Set([...marks(e.base), ...marks(mine)]);
+        if (!marks(cur).some((m) => own.has(m))) continue;
+        cur = normalizeStartup(mergeTimed(normalizeStartup(e.base), mine, cur, e, times));
+        if (e.at && (!at || e.at > at)) at = e.at;
+        took.push(tookOf(e));
+        applied = true;
+      }
     if (!applied || !cur || (srv && same(cur, srv))) continue;
     const next = cur;
     list = list.some((x) => x.id === id) ? list.map((x) => (x.id === id ? next : x)) : [next, ...list];
@@ -1297,9 +1313,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const syncedAtLoad = useRef<string | null>(null); // SYNCED when this page loaded
   // The copy this tab last wrote to the journal per company (see rebased), and the companies this
   // page's load saves as new, with their GONE_MADE marks, dropped once that save is confirmed.
-  const written = useRef(new Map<string, { at: string; data: Startup }>());
+  const written = useRef(new Map<string, { at: string; data: Startup; n?: number }>());
   const rebasedTo = useRef(new Map<string, Startup>()); // see replayedCopy
   const dropMade = useRef(new Map<string, string[]>());
+  // Counts the copies written to the journal (`n` in written); per save, the count when it was made
+  // (a save made after a copy was written may carry more than it: see persist).
+  const writes = useRef(0);
+  const attemptAt = useRef(new WeakMap<Attempt, number>());
   const madeAt = useRef(new Map<string, number>()); // companies created in this tab without the server: when
   const who = useRef<string | null>(null); // the signed-in account, from the initial load
   const journaling = useRef(false); // on with Supabase, also while it could not be reached at load
@@ -1350,13 +1370,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (w && rebased(id, w, (taken ??= readTaken(Date.now())))) {
           pending.current.set(id, w.data);
           rebasedTo.current.set(id, w.data);
-          // Its saves with no answer so far, and the one on its way, carried no newer copy than that
+          // Its saves with no answer so far, and the one on its way if made before that copy was written
+          // (not, e.g., a retry carrying a merge with a teammate's copy), carried no newer copy than that
           // one: settled by it.
           unsure.current.delete(id);
           const going = inflight.current.get(id);
-          if (going) settledTries.current.add(going);
+          if (going && ((attemptAt.current.get(going) ?? Infinity) < (w.n ?? -Infinity) || going.body === JSON.stringify(w.data)))
+            settledTries.current.add(going);
         }
-        written.current.set(id, { at: editedAt.current.get(id) ?? now, data });
+        written.current.set(id, { at: editedAt.current.get(id) ?? now, data, n: ++writes.current });
         const base = pending.current.get(id) ?? null;
         // Saves that may go (or have gone) through without this page seeing the answer.
         const fl = inflight.current.get(id);
@@ -1906,6 +1928,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const cond: Record<string, string> = !hasRevs.current ? {} : rev != null ? { "If-Match": `"${rev}"` } : { "If-None-Match": "*" };
       const body = JSON.stringify(s);
       const attempt: Attempt = { saveId: newSaveId(), rev: rev ?? null, body };
+      attemptAt.current.set(attempt, writes.current);
       inflight.current.set(id, attempt);
       // No answer, or a server error: it may still have been applied. Kept until a save is confirmed or
       // the server copy settles it. The same copy sent again counts once; at most 30 different ones
@@ -1941,7 +1964,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       if (res.status === 401 || res.status === 403) throw failure(res, json);
       if (res.ok) {
-        bases.current.set(id, body);
+        // Settled by a replayed copy (see persist): that copy, newer and saved after it, stays the base.
+        const replayed = settledTries.current.has(attempt) ? rebasedTo.current.get(id) : undefined;
+        bases.current.set(id, replayed ? JSON.stringify(replayed) : body);
         if (typeof json.rev === "number") revs.current.set(id, json.rev);
         revsTick.current++;
         unsure.current.delete(id);
