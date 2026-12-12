@@ -300,6 +300,31 @@ function readCachedRevs(raw: string | null): Map<string, number> {
   return out;
 }
 
+/** `id` with the first free suffix (-1, -2, …) not in `taken` (which then holds it). */
+function freshId(id: string, taken: Set<string>) {
+  for (let n = 1; ; n++) {
+    const c = `${id.slice(0, 120 - `-${n}`.length)}-${n}`;
+    if (!taken.has(c)) {
+      taken.add(c);
+      return c;
+    }
+  }
+}
+
+/**
+ * Ids in use beyond the companies shown: those the server had when this browser last saw it, and
+ * those with work not confirmed yet. A new company gets none of them (its list may be incomplete,
+ * e.g. while the server cannot be reached).
+ */
+export function knownIds(): Set<string> {
+  const out = new Set<string>();
+  try {
+    for (const id of Object.keys(JSON.parse(localStorage.getItem(REVS) || "{}") ?? {})) out.add(id);
+  } catch {}
+  for (const e of readJournal()) out.add(e.id);
+  return out;
+}
+
 const newSaveId = () => {
   try {
     return crypto.randomUUID();
@@ -351,7 +376,8 @@ const FITS: Fit[] = [
  * Replaces this tab's entries and keeps other tabs'. `others`, when given, replaces the other tabs'
  * entries too (after this tab took them over at load). `mine(fit)` gives this tab's entries: if the
  * browser's storage is full, the cached company list is given up first when it is only a cache of the
- * server's copies (`cacheOnly`), then less is recorded (see FITS). False: not written.
+ * server's copies (`cacheOnly`), then this tab's copies for earlier versions, then other tabs' ones,
+ * then less is recorded (see FITS). False: not written.
  */
 function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[] | undefined, cacheOnly: boolean): boolean {
   try {
@@ -378,11 +404,25 @@ function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[]
   // LEGACY). Before this browser's companies were uploaded the list is the only copy of some of them:
   // it stays.
   if (write(FITS[0])) return true;
-  if (cacheOnly)
+  if (cacheOnly) {
     try {
       localStorage.removeItem(KEY); // rewritten when there is room again
     } catch {}
-  return FITS.some(write);
+    if (write(FITS[0])) return true;
+  }
+  if (write(FITS[1])) return true;
+  // Then other tabs' whole copies for earlier versions, beyond each company's first save (removed
+  // whole: earlier versions read a save recorded without a copy as carrying exactly `data`). This
+  // version reads `attempts`, so only entries that have them lose any.
+  let freed = false;
+  others = others!.map((e) => {
+    if (!e || !Array.isArray(e.attempts) || !Array.isArray(e.tries)) return e;
+    const tries = e.tries.filter((t, i) => i === 0 || !t?.data);
+    if (tries.length === e.tries.length) return e;
+    freed = true;
+    return { ...e, tries };
+  });
+  return (freed && write(FITS[1])) || FITS.slice(2).some(write);
 }
 
 /**
@@ -401,6 +441,8 @@ function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[]
  * - A company that was deleted meanwhile is re-created only by recent work; a company created here
  *   always is (it may never have reached the server).
  * - A deletion is applied only if the company is still at the revision that was deleted.
+ * - A company created here that never left this browser, under an id the server has, is another
+ *   company with the same name: it gets a new id (unique, also against `reserved`).
  */
 export function replayJournal(
   entries: PendingEntry[],
@@ -409,6 +451,7 @@ export function replayJournal(
   revMap: Record<string, number> | undefined,
   now: number,
   landed?: Set<string> | null,
+  reserved: Iterable<string> = [],
 ) {
   let list = [...start];
   const saves = new Map<string, { base: Startup | null; rev: number | null; at?: string }>();
@@ -416,6 +459,28 @@ export function replayJournal(
   const age = (e: PendingEntry) => now - (Date.parse(e.at ?? "") || now);
   const byId = new Map<string, PendingEntry[]>();
   for (const e of [...entries].sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""))) byId.set(e.id, [...(byId.get(e.id) ?? []), e]);
+  // Created here (no base) and never sent, while the server has a company with that id: made
+  // elsewhere meanwhile, or missing from this browser's list when this one was created (e.g. offline,
+  // without the cached list). Merging would put this company's data on that one: it is moved, with
+  // the work that followed it here (no known revision, never sent), to a new id. Not when the server
+  // holds exactly one of its copies (it was saved after all), nor when a save of it may have gone.
+  const taken = new Set([...server.map((x) => x.id), ...list.map((x) => x.id), ...entries.map((e) => e.id), ...reserved]);
+  for (const [id, es] of [...byId]) {
+    const srv = server.find((x) => x.id === id);
+    const unsent = (e: PendingEntry) => e.rev == null && !triesOf(e).length;
+    const from = es.findIndex((e) => e.kind === "save" && !e.base && unsent(e));
+    if (!srv || from < 0 || es.some((e) => e.rev == null && triesOf(e).length)) continue;
+    const moved = es.slice(from).filter(unsent);
+    if (moved.some((e) => e.kind === "save" && e.data && same(normalizeStartup(e.data), srv))) continue;
+    const to = freshId(id, taken);
+    const rest = es.filter((e) => !moved.includes(e));
+    if (rest.length) byId.set(id, rest);
+    else byId.delete(id);
+    byId.set(
+      to,
+      moved.map((e) => ({ ...e, id: to, ...(e.data ? { data: { ...e.data, id: to } } : {}), ...(e.base ? { base: { ...e.base, id: to } } : {}) })),
+    );
+  }
   for (const [id, es] of byId) {
     const srv = server.find((x) => x.id === id);
     const srvRev = revMap?.[id];
@@ -490,6 +555,44 @@ export function replayJournal(
     saves.set(id, { base: srv ?? null, rev: srvRev ?? null, at });
   }
   return { list, saves, deletes };
+}
+
+/**
+ * The cached list `list` with the work in the journal on top (while the server cannot be reached:
+ * the list may have been written by a tab that did not have it), as the next successful load will
+ * apply it: `you`'s or anyone's, not expired, in the order it was made; per company the newest decides
+ * between saving and deleting. A copy shown that is not the cached one takes the revision its work
+ * started from, if the cached one had none (`revs`).
+ */
+export function withJournal(list: Startup[], journal: PendingEntry[], you: string | null, now: number, revs: Map<string, number>): Startup[] {
+  const byId = new Map<string, PendingEntry[]>();
+  for (const e of [...journal].sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""))) {
+    if (now - (Date.parse(e.at ?? "") || now) >= KEEP_DAYS * 86_400_000) continue;
+    if (e.who && e.who !== "team" && you && e.who !== you) continue;
+    byId.set(e.id, [...(byId.get(e.id) ?? []), e]);
+  }
+  let out = [...list];
+  for (const [id, es] of byId) {
+    if (es[es.length - 1].kind === "delete") {
+      out = out.filter((x) => x.id !== id);
+      continue;
+    }
+    let cur = out.find((x) => x.id === id);
+    let rev: number | null = null; // the latest revision this work started from
+    for (const e of es.slice(es.map((x) => x.kind).lastIndexOf("delete") + 1)) {
+      if (e.kind !== "save" || !e.data) continue;
+      const mine = normalizeStartup(e.data);
+      if (mine.sample) continue;
+      const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(id, mine.name));
+      cur = cur ? normalizeStartup(merge3(from, mine, cur)) : mine;
+      if (typeof e.rev === "number") rev = Math.max(rev ?? e.rev, e.rev);
+    }
+    const next = cur;
+    if (!next) continue;
+    if (!revs.has(id) && rev != null) revs.set(id, rev);
+    out = out.some((x) => x.id === id) ? out.map((x) => (x.id === id ? next : x)) : [next, ...out];
+  }
+  return out;
 }
 
 function goToLogin() {
@@ -635,6 +738,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const who = useRef<string | null>(null); // the signed-in account, from the initial load
   const journaling = useRef(false); // on with Supabase, also while it could not be reached at load
   const degraded = useRef(false); // Supabase is set up but could not be reached at page load
+  const keyByOthers = useRef(false); // the cached list (and its revisions) was last written by another tab
+  const revsTick = useRef(0); // counts updates of `revs`
+  const keyChecked = useRef(-1); // `revsTick` when that list was last compared with this tab's (see freshenKey)
+  const adopting = useRef(false); // server copies taken in, not rendered yet (the cache effect writes them)
   const flushRef = useRef<() => Promise<void>>(async () => {});
   const refreshRef = useRef<() => Promise<void>>(async () => {});
   const remote = backend === "supabase";
@@ -644,6 +751,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const hasRevs = useRef(false);
   const remember = (list: Startup[], revMap: Record<string, number> | undefined) => {
     if (revMap) hasRevs.current = true;
+    revsTick.current++;
     for (const d of list) {
       bases.current.set(d.id, JSON.stringify(d));
       if (revMap && typeof revMap[d.id] === "number") revs.current.set(d.id, revMap[d.id]);
@@ -662,8 +770,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
     const entries = (fit: Fit) => {
       const out: PendingEntry[] = [];
-      const room = { left: LEGACY }; // shared by all companies
-      for (const [id, base] of pending.current) {
+      const room = { left: LEGACY }; // shared by all companies, the latest edited first
+      const at = (id: string) => editedAt.current.get(id) ?? "";
+      for (const id of [...pending.current.keys()].sort((a, b) => at(b).localeCompare(at(a)))) {
+        const base = pending.current.get(id) ?? null;
         const data = latest.current.find((x) => x.id === id);
         if (!data) continue;
         // Saves that may go (or have gone) through without this page seeing the answer.
@@ -687,8 +797,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           : "This browser's storage is full: keep this tab open until your changes are saved.",
       );
     // Revisions as confirmed so far (also after a save, which changes no company here): an offline
-    // deletion later applies only to the copy that was seen.
-    if (backendRef.current === "supabase") cacheRevs(latest.current, revs.current);
+    // deletion later applies only to the copy that was seen. They go with the cached list: not while
+    // it is another tab's (see freshenKey).
+    if (backendRef.current === "supabase" && !keyByOthers.current) cacheRevs(latest.current, revs.current);
   }, []);
 
   // ---- initial load ----
@@ -727,7 +838,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           try {
             firstTime = !localStorage.getItem(SYNCED);
           } catch {}
-          const onlyLocal = firstTime ? (local ?? []).filter((s) => !s.sample && !ids.has(s.id)) : [];
+          // One whose id the server already has is another company with the same name: it goes under a
+          // new id, unless it is that very copy or this browser saw that company on the server before
+          // (its copy here is then a cached one).
+          const onlyLocal: Startup[] = [];
+          if (firstTime) {
+            const seen = new Set<string>();
+            try {
+              for (const id of Object.keys(JSON.parse(localStorage.getItem(REVS) || "{}") ?? {})) seen.add(id);
+            } catch {}
+            const taken = new Set([...ids, ...(local ?? []).map((s) => s.id)]);
+            for (const s of local ?? []) {
+              if (s.sample) continue;
+              const srv = server.find((x) => x.id === s.id);
+              if (!srv) onlyLocal.push(s);
+              else if (!seen.has(s.id) && !same(s, srv)) onlyLocal.push({ ...s, id: freshId(s.id, taken) });
+            }
+          }
           if (onlyLocal.length) await api("/api/dossiers", { method: "POST", body: JSON.stringify({ dossiers: onlyLocal }) });
           try {
             localStorage.setItem(SYNCED, new Date().toISOString());
@@ -753,7 +880,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const keep = journal.filter((e) => ofLiveTab(e) || (!expired(e) && !mineToReplay(e)));
           // Only a receipt is proof: a save without one is "cannot tell" (receipts are written after the save).
           const landed = Array.isArray(json.landed) ? new Set<string>(json.landed.filter((x: unknown) => typeof x === "string")) : null;
-          const r = replayJournal(replay, list, server, json.revs, now, landed);
+          const r = replayJournal(replay, list, server, json.revs, now, landed, journal.map((e) => e.id));
           list = r.list;
           for (const [id, s] of r.saves) {
             dirty.current.add(id);
@@ -797,24 +924,84 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       try {
         synced = degraded.current && !!localStorage.getItem(SYNCED);
       } catch {}
-      setStartups(local ?? (synced ? [] : sampleStartups()));
+      let shown = local ?? (synced ? [] : sampleStartups());
+      // The cached list may have been written by another tab that did not have this browser's
+      // unconfirmed work: it is shown on top, as the next successful load will apply it.
+      if (degraded.current) shown = withJournal(shown, readJournal(), who.current, Date.now(), revs.current);
+      setStartups(shown);
       setBackend("local");
       setReady(true);
     })();
   }, [onLogin, persist]);
 
   // ---- local cache and journal ----
+  const cacheFull = useRef(false); // without Supabase: the last change could not be stored
+  // With Supabase, another tab may have written the cached list with an older copy of a company than
+  // this tab has (it loaded just before a save of this tab went through); a later visit without the
+  // server would show and edit that copy. After a refresh or a save, this tab puts in it its own copy
+  // of each company it has a later revision of than the copy cached (with its revision). A cached
+  // revision never goes down, so tabs never take turns at it.
+  const freshenKey = useCallback(() => {
+    if (!keyByOthers.current || adopting.current || backendRef.current !== "supabase" || keyChecked.current === revsTick.current) return;
+    keyChecked.current = revsTick.current;
+    let cachedList: Startup[];
+    let cached: Map<string, number>;
+    try {
+      const raw = localStorage.getItem(KEY);
+      cachedList = raw ? JSON.parse(raw) : null;
+      if (!Array.isArray(cachedList)) return;
+      cached = readCachedRevs(raw);
+    } catch {
+      return;
+    }
+    // Only copies cached with a lower revision are replaced (by this tab's): the others stay as they are.
+    const mine = new Map<string, Startup>();
+    for (const s of latest.current) {
+      const rev = revs.current.get(s.id);
+      const at = cached.get(s.id);
+      if (rev != null && at != null && at < rev) mine.set(s.id, s);
+    }
+    if (!mine.size) return;
+    const list = cachedList.map((x) => mine.get(x?.id) ?? x);
+    const listRevs = new Map<string, number>();
+    for (const x of list) {
+      const rev = mine.has(x.id) ? revs.current.get(x.id) : cached.get(x.id);
+      if (rev != null) listRevs.set(x.id, rev);
+    }
+    try {
+      localStorage.setItem(KEY, JSON.stringify(list));
+      cacheRevs(list, listRevs);
+    } catch {
+      // Not rewritten (storage full): an outdated cache must not stay (see the cache effect).
+      try {
+        if (localStorage.getItem(SYNCED)) localStorage.removeItem(KEY);
+      } catch {}
+    }
+  }, []);
   useEffect(() => {
+    adopting.current = false;
     if (!ready) return;
     try {
       const next = JSON.stringify(startups);
       if (localStorage.getItem(KEY) !== next) localStorage.setItem(KEY, next);
+      keyByOthers.current = false;
+      if (cacheFull.current) {
+        cacheFull.current = false;
+        setSync("idle");
+        setSyncError(null);
+      }
     } catch {
       // Not rewritten (storage full): once this browser's companies were uploaded it is only a cache,
       // and an outdated one must not be shown (and edited) on a later visit without the server.
       try {
         if (journaling.current && localStorage.getItem(SYNCED)) localStorage.removeItem(KEY);
       } catch {}
+      // Without Supabase it is the only copy: say so.
+      if (!journaling.current) {
+        cacheFull.current = true;
+        setSync("error");
+        setSyncError("This browser could not store your latest changes (its storage is full or blocked): copy them somewhere safe before closing this tab.");
+      }
     }
     persist();
   }, [startups, ready, persist]);
@@ -828,6 +1015,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const onStorage = (e: StorageEvent) => {
       if (e.key !== KEY || !e.newValue) return;
       if (backendRef.current === "supabase") {
+        keyByOthers.current = true;
+        keyChecked.current = -1;
         soon ??= setTimeout(() => {
           soon = null;
           refreshRef.current();
@@ -871,6 +1060,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // React runs the update. Same for saves of ours that got no answer (see settle).
     const baseOf = new Map(list.map((t) => [t.id, bases.current.get(t.id)]));
     const triesFor = new Map(list.map((t) => [t.id, unsure.current.get(t.id)]));
+    adopting.current = true;
     setStartups((cur) => {
       let next = [...cur];
       for (const theirs of list) {
@@ -949,6 +1139,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (res.ok) {
         bases.current.set(id, body);
         if (typeof json.rev === "number") revs.current.set(id, json.rev);
+        revsTick.current++;
         unsure.current.delete(id);
         return;
       }
@@ -976,6 +1167,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const merged = normalizeStartup(unsureOnly ? merge3(ownBase(from, theirs, sentCopies(tries, theirs)) as Startup, theirs, mine) : merge3(from, mine, theirs));
       if (typeof json.rev === "number") revs.current.set(id, json.rev);
       else revs.current.delete(id);
+      revsTick.current++;
       bases.current.set(id, JSON.stringify(theirs));
       // The unsaved work now starts from their copy, which settles earlier saves with no answer.
       if (pending.current.has(id)) {
@@ -1073,9 +1265,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       dels.forEach((id) => busy.delete(id));
       saves.current++;
       persist();
+      freshenKey();
       if (!failed && (dirty.current.size || deleted.current.size) && !timer.current) schedule();
     }
-  }, [saveOne, signedOut, persist, schedule]);
+  }, [saveOne, signedOut, persist, schedule, freshenKey]);
 
   flushRef.current = flush;
 
@@ -1150,6 +1343,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             : { dossiers: [], revs: {} };
           const receipts = Array.isArray(json.landed) ? new Set<string>(json.landed.filter((x: unknown) => typeof x === "string")) : null;
           adopt((json.dossiers as unknown[]).map(normalizeStartup), json.revs ?? {}, gone, receipts);
+          // Up to date with the server: the cached list may hold older copies (see freshenKey).
+          freshenKey();
           return;
         }
         const before = saves.current;
@@ -1177,7 +1372,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       document.removeEventListener("visibilitychange", onVisible);
       refreshRef.current = async () => {};
     };
-  }, [remote, flush, adopt, signedOut]);
+  }, [remote, flush, adopt, signedOut, freshenKey]);
 
   // ---- this tab is open (see TABS) ----
   useEffect(() => {

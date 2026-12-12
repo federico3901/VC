@@ -7,7 +7,7 @@ import { PipelineTable } from "@/components/PipelineTable";
 import { SectorGroups } from "@/components/SectorGroups";
 import { emptyStartup, slugify } from "@/lib/model";
 import { today } from "@/lib/format";
-import { useStore } from "@/lib/store";
+import { knownIds, useStore } from "@/lib/store";
 
 function Companies() {
   const { startups, ready, save, reset, removeMany, backend } = useStore();
@@ -32,7 +32,9 @@ function Companies() {
     e.preventDefault();
     if (!name.trim()) return;
     let id = slugify(name);
-    while (startups.some((s) => s.id === id)) id += "-1";
+    // Also not an id in use that this list may lack (e.g. while the server cannot be reached).
+    const known = knownIds();
+    while (startups.some((s) => s.id === id) || known.has(id)) id += "-1";
     const s = emptyStartup(id, name.trim());
     s.lastContact = today();
     s.notes = [{ id: crypto.randomUUID(), date: today(), kind: "Note", author: "", title: "Dossier created", body: "" }];

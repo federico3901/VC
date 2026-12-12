@@ -70,7 +70,9 @@ export function TopBar() {
   const syncLabel =
     backend === "supabase"
       ? sync === "saving" ? "Saving…" : sync === "error" ? "Not saved — retrying" : "Saved to cloud"
-      : backend === "local" ? (syncError ? "Cloud unavailable — this browser only" : "Saved in this browser") : "";
+      : backend === "local"
+        ? sync === "error" ? "Not saved in this browser" : syncError ? "Cloud unavailable — this browser only" : "Saved in this browser"
+        : "";
 
   async function logout() {
     try {
