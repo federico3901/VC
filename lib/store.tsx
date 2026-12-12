@@ -355,7 +355,8 @@ const madeHere = (e: PendingEntry) => e.kind === "save" && !e.base && !!e.data &
  * The work on a company that belongs to another one than `srv`, the server's company with its id
  * (see replayJournal): a company created here that never left this browser, and the work done on
  * copies of it (as far as their notes tell, or made after it without a known revision). None when
- * `srv` is that company (saved after all), or when a save of it may have gone through.
+ * `srv` is that company (saved after all, or a copy of it that merging it into only adds to: see
+ * fitsIn), or when a save of it may have gone through.
  */
 function otherCompany(es: PendingEntry[], srv: Startup): PendingEntry[] {
   const from = es.findIndex(madeHere);
@@ -372,7 +373,19 @@ function otherCompany(es: PendingEntry[], srv: Startup): PendingEntry[] {
     const ofMade = made.some((d) => sameOrigin(base, d));
     return ofSrv !== ofMade ? ofMade : i >= from;
   });
-  return moved.some((e) => e.kind === "save" && e.data && same(normalizeStartup(e.data), srv)) ? [] : moved;
+  if (moved.some((e) => e.kind === "save" && e.data && same(normalizeStartup(e.data), srv))) return [];
+  return made.every((d) => sameOrigin(d, srv) && fitsIn(normalizeStartup(d), srv)) ? [] : moved;
+}
+
+/**
+ * A copy `srv` of the company `d` created here (they share a note, or the Notion page both were
+ * imported from) that `d`, merged in as a creation
+ * (from an empty company), only adds to: no value both hold differently, so whichever copy reached the
+ * server first and whatever was changed there since, nothing is undone and nothing of `d` is lost.
+ */
+function fitsIn(d: Startup, srv: Startup) {
+  const from = normalizeStartup(emptyStartup(srv.id, d.name));
+  return same(merge3(from, d, srv), merge3(from, srv, d));
 }
 
 /**
@@ -561,7 +574,8 @@ function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[]
  *   always is (it may never have reached the server).
  * - A deletion is applied only if the company is still at the revision that was deleted.
  * - A company created here that never left this browser, under an id the server has, is another
- *   company with the same name (or a copy of it others may have changed since): it goes, with the
+ *   company with the same name (or a copy of it others may have changed since, unless merging it there
+ *   only adds to that copy: see otherCompany): it goes, with the
  *   work done on it, to the company that holds exactly one of its copies if there is one, else to a
  *   new id (unique, also against `reserved`). Work never sent made on a copy of a company that is
  *   under another id now goes there too (see homeOf), even if that company was deleted meanwhile.
