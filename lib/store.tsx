@@ -2097,7 +2097,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const r = JSON.parse(localStorage.getItem(REVS) || "{}");
       if (r && typeof r === "object" && Object.prototype.hasOwnProperty.call(r, id)) return true;
       const since = madeAt.current.get(id) ?? first;
-      if (Object.entries(readTaken(Date.now())).some(([k, v]) => k.endsWith(`|${id}|save`) && v[1] >= since)) return true;
+      // Not a replay whose load's save as new is still waiting in the journal, unconfirmed (no base, no
+      // revision, taking over that tab's work): it may never have reached the server.
+      const waiting = readJournal().filter((e) => e.id === id && e.kind === "save" && !e.base && e.rev == null && Array.isArray(e.took));
+      const names = (ts: Took[] | undefined, tab: string, depth = 0): boolean =>
+        Array.isArray(ts) && ts.some((t) => !!t && (t.tab === tab || (depth < 8 && names(t.took, tab, depth + 1))));
+      const counts = ([k, v]: [string, Taken]) => k.endsWith(`|${id}|save`) && v[1] >= since && (v[4] === 1 || !waiting.some((e) => names(e.took, k.split("|")[0])));
+      if (Object.entries(readTaken(Date.now())).some(counts)) return true;
       return !syncedAtLoad.current && !!localStorage.getItem(SYNCED);
     } catch {
       return true;
