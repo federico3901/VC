@@ -338,7 +338,7 @@ function readTaken(now: number): Record<string, Taken> {
 }
 function writeTaken(taken: Record<string, Taken>, replayed: PendingEntry[], now: number) {
   for (const e of replayed) {
-    if (!unsent(e) || typeof e.at !== "string") continue;
+    if (e.kind !== "save" || typeof e.at !== "string") continue;
     const r = taken[takenKey(e)];
     const d = digest(e.data ?? null);
     const c = copyDigest(e.data);
@@ -365,12 +365,17 @@ function readGoneMade(now: number): Record<string, number> {
   } catch {}
   return out;
 }
-function noteGoneMade(m: string[], now: number) {
+function noteGoneMade(m: string[], now: number, drop = false) {
   if (!m.length) return;
   const g = readGoneMade(now);
-  for (const x of m) g[x] = now;
+  if (drop && !m.some((x) => x in g)) return;
+  for (const x of m) {
+    if (drop) delete g[x];
+    else g[x] = now;
+  }
   try {
-    localStorage.setItem(GONE_MADE, JSON.stringify(g));
+    if (Object.keys(g).length) localStorage.setItem(GONE_MADE, JSON.stringify(g));
+    else localStorage.removeItem(GONE_MADE);
   } catch {}
 }
 
@@ -456,6 +461,18 @@ function holds(s: Startup, e: PendingEntry) {
   const from = e.base ? normalizeStartup({ ...e.base, id: s.id }) : normalizeStartup(emptyStartup(s.id, mine.name));
   return same(normalizeStartup(merge3(from, mine, shown)), shown);
 }
+// Does `s` hold the work of the save `e` but where work in `seen` (shown there too) changed it later?
+function overridden(s: Startup, e: PendingEntry, seen: PendingEntry[]) {
+  if (e.kind !== "save" || !e.data) return false;
+  const times: FieldTimes = new Map();
+  for (const c of seen) if (c.kind === "save" && c.data) noteTimes(times, c, normalizeStartup(c.data), c.base ? normalizeStartup(c.base) : undefined);
+  if (!times.size) return false;
+  const shown = normalizeStartup(s);
+  const mine = normalizeStartup({ ...e.data, id: s.id });
+  const from = e.base ? normalizeStartup({ ...e.base, id: s.id }) : normalizeStartup(emptyStartup(s.id, mine.name));
+  const out = merge3(from, mine, shown, (path) => timeAt(times, pathKey(path)) > fieldTime(e, pathKey(path)));
+  return same(normalizeStartup(out), shown);
+}
 // Is `e` (as the journal had it) among the work the deletion `d` was made on? Only a deletion that says
 // what its view showed (covers) can tell. Work a load took over (see PendingEntry.took) is, when the
 // deletion covers all of it and nothing was typed on it since.
@@ -471,19 +488,29 @@ const tookOf = (e: PendingEntry): Took => {
 };
 /**
  * Of a company's entries (in the order made), the work to apply, in the order to apply it; null: its
- * deletion decides. The newest deletion takes the work before it, except work its view did not show
- * (covers): that is concurrent with it, and edits beat deletions. `keepWork`: all of it applies.
+ * deletion decides. A deletion takes the work before it that its view showed (covers; one without
+ * covers, from earlier versions, all of it). Work no deletion took is concurrent with them: edits beat
+ * deletions, and the company comes back with all its work (where values differ, the one typed last
+ * stays, see mergeTimed). `keepWork`: all of it applies.
  */
 function toApply(es: PendingEntry[], keepWork: boolean): PendingEntry[] | null {
   if (keepWork) return madeFirst(es);
-  const kinds = es.map((x) => x.kind);
-  const lastDel = kinds.lastIndexOf("delete");
+  const lastDel = es.map((x) => x.kind).lastIndexOf("delete");
   if (lastDel < 0) return madeFirst(es);
-  const del = es[lastDel];
-  const prevDel = lastDel > 0 ? kinds.lastIndexOf("delete", lastDel - 1) : -1;
-  const unseen = Array.isArray(del.covers) ? es.slice(prevDel + 1, lastDel).filter((e) => e.kind === "save" && !covered(del, e)) : [];
-  if (lastDel === es.length - 1 && !unseen.length) return null;
-  return madeFirst([...unseen, ...es.slice(lastDel + 1)]);
+  let unseen: PendingEntry[] = [];
+  let since = 0; // after the last deletion without covers
+  es.slice(0, lastDel + 1).forEach((e, i) => {
+    if (e.kind === "save") unseen.push(e);
+    else if (e.kind === "delete") {
+      if (Array.isArray(e.covers)) unseen = unseen.filter((x) => !covered(e, x));
+      else {
+        unseen = [];
+        since = i + 1;
+      }
+    }
+  });
+  if (!unseen.length) return lastDel === es.length - 1 ? null : madeFirst(es.slice(lastDel + 1));
+  return madeFirst(es.slice(since).filter((e) => e.kind === "save"));
 }
 // A part of a company (see changedPaths) as a key of PendingEntry.fieldAt and of FieldTimes.
 const SEP = "\u001f";
@@ -1184,6 +1211,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const fieldAt = useRef(new Map<string, Record<string, string>>()); // see PendingEntry.fieldAt
   const tookOver = useRef(new Map<string, Took[]>()); // see PendingEntry.took
   const syncedAtLoad = useRef<string | null>(null); // SYNCED when this page loaded
+  const madeAt = useRef(new Map<string, number>()); // companies created in this tab without the server: when
   const who = useRef<string | null>(null); // the signed-in account, from the initial load
   const journaling = useRef(false); // on with Supabase, also while it could not be reached at load
   const degraded = useRef(false); // Supabase is set up but could not be reached at page load
@@ -1396,7 +1424,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // (The same copy: a clock set back must not make a later edit look like the one replayed.)
           const again = (e: PendingEntry) => {
             const r = taken[takenKey(e)];
-            return unsent(e) && !!r && r[0] >= (e.at ?? "\uffff") && (r[2] === undefined || r[2] === digest(e.data ?? null));
+            return e.kind === "save" && !!r && r[0] >= (e.at ?? "\uffff") && (r[2] === undefined || r[2] === digest(e.data ?? null));
           };
           const replay = journal.filter((e) => !ofLiveTab(e) && !expired(e) && mineToReplay(e) && !again(e));
           const keep = journal.filter((e) => ofLiveTab(e) || (!expired(e) && !mineToReplay(e) && !again(e)));
@@ -1414,6 +1442,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const goneMade = new Set(Object.keys(readGoneMade(now)));
           const r = replayJournal(replay.map(moveWith), list, server, json.revs, now, landed, journal.map((e) => e.id), renamed.values(), replayedAs, goneMade);
           list = r.list;
+          // A company this load saves as new is on the server from now on (see GONE_MADE).
+          for (const [id, s] of r.saves)
+            if (s.base == null)
+              noteGoneMade([...family([list.find((x) => x.id === id)], journal.filter((e) => e.id === id), true)], now, true);
           for (const [id, s] of r.saves) {
             dirty.current.add(id);
             pending.current.set(id, s.base);
@@ -1927,6 +1959,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!pending.current.has(id)) {
           pending.current.set(id, before ?? null);
           pendingRev.current.set(id, before ? (revs.current.get(id) ?? null) : null);
+          if (!before) madeAt.current.set(id, Date.now());
         }
         pendingDel.current.delete(id);
       } else if (!unstored.current.has(id)) {
@@ -1937,14 +1970,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [remote, schedule],
   );
 
-  // Did the company `id` (created in this tab) reach the server some other way: a load replayed work
-  // on it (TAKEN), the cached list has its revision, or this browser's first upload ran since this page
-  // loaded?
+  // Did the company `id` (not known to the server when this tab showed it) reach the server some other
+  // way: a load replayed work on it (TAKEN; since this tab created it, if it did: an earlier company may
+  // have had its id), the cached list has its revision, or this browser's first upload ran since this
+  // page loaded?
   const reachedServer = useCallback((id: string) => {
     try {
       const r = JSON.parse(localStorage.getItem(REVS) || "{}");
       if (r && typeof r === "object" && Object.prototype.hasOwnProperty.call(r, id)) return true;
-      if (Object.keys(readTaken(Date.now())).some((k) => k.endsWith(`|${id}|save`))) return true;
+      const since = madeAt.current.get(id) ?? 0;
+      if (Object.entries(readTaken(Date.now())).some(([k, v]) => k.endsWith(`|${id}|save`) && v[1] >= since)) return true;
       return !syncedAtLoad.current && !!localStorage.getItem(SYNCED);
     } catch {
       return true;
@@ -1952,6 +1987,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
   const forget = useCallback(
     (id: string) => {
+      // This tab's entry on it, if it has one: a load may have taken it over (see PendingEntry.took).
+      const ownAt = pending.current.has(id) ? editedAt.current.get(id) : undefined;
       editedAt.current.set(id, new Date().toISOString());
       fieldAt.current.delete(id);
       tookOver.current.delete(id);
@@ -1962,6 +1999,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         pendingRev.current.delete(id);
         pendingDel.current.add(id);
         delRev.current.set(id, revs.current.get(id) ?? null);
+        // If it gets no answer: this view showed none of the journal's work (a load applies or keeps it).
+        delCovers.current.set(id, []);
       } else if (degraded.current) {
         // Applied after the next successful load if the company is still at the revision last seen.
         // With it goes the journal's work this view showed on it (wherever that load puts it): what
@@ -1974,25 +2013,29 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // (Saves of this company: under its id another tab may have had a teammate's.)
         const ofIt = readJournal().filter((e) => e.kind === "save" && e.id === id);
         const fam = family([shown], ofIt, true);
+        const tab = thisTab();
         if (shown && !pending.current.has(id)) {
-          const tab = thisTab();
           const isSeen = (e: PendingEntry) => seen.some((x) => x.tab === e.tab && x.id === e.id && x.at === e.at);
           const carried = (e: PendingEntry) => seen.some((c) => c.kind === "save" && !!c.base && c.id === e.id && holds(c.base, e));
           for (let grew = true; grew; ) {
             grew = false;
             for (const e of ofIt)
-              if (e.tab !== tab && !isSeen(e) && (inFamily(e.base, fam) || inFamily(e.data, fam)) && (holds(shown, e) || carried(e))) {
+              if (e.tab !== tab && !isSeen(e) && (inFamily(e.base, fam) || inFamily(e.data, fam)) && (holds(shown, e) || carried(e) || overridden(shown, e, seen))) {
                 seen.push(e);
                 grew = true;
               }
           }
         }
         const covers = seen.map((e) => ({ tab: e.tab, id: e.id, at: e.at }));
-        // Created here and, as far as this browser can tell, never on the server (see GONE_MADE).
-        if (createdHere && !reachedServer(id)) noteGoneMade([...fam], Date.now());
+        if (ownAt) covers.push({ tab, id, at: ownAt });
+        // Not known to the server (created here, or with no revision) and, as far as this browser can
+        // tell, never on it (see GONE_MADE).
+        if ((createdHere || revs.current.get(id) == null) && !reachedServer(id)) noteGoneMade([...fam], Date.now());
+        // A load took over this tab's creation (its save may have gone): the deletion is recorded.
+        const takenOwn = createdHere && !!readTaken(Date.now())[`${tab}|${id}|save`];
         pending.current.delete(id);
         pendingRev.current.delete(id);
-        if (!createdHere || covers.length) {
+        if (!createdHere || seen.length || takenOwn) {
           pendingDel.current.add(id);
           delRev.current.set(id, revs.current.get(id) ?? null);
           delCovers.current.set(id, covers);

@@ -69,8 +69,8 @@ function mergeValue(base: Json, mine: Json, theirs: Json, path: string[] = [], p
 
 /**
  * Where `b` differs from `a`, at the places merge3 tells apart (see TheirsWins): a key of an object,
- * an item of a list with identities (added, removed or changed in it), else the whole value (a list
- * only reordered included).
+ * an item of a list with identities (added, removed or changed in it; a list only reordered: its
+ * ORDER, which names none of its items), else the whole value.
  */
 export function changedPaths(a: Json, b: Json, path: string[] = [], out: string[][] = []): string[][] {
   if (same(a, b)) return out;
@@ -87,12 +87,14 @@ export function changedPaths(a: Json, b: Json, path: string[] = [], out: string[
       for (const id of new Set([...A.keys(), ...B.keys()]))
         if (!A.has(id) || !B.has(id)) out.push([...path, id]);
         else changedPaths(A.get(id), B.get(id), [...path, id], out);
-      if (out.length > n) return out;
+      if (out.length === n) out.push([...path, ORDER]);
+      return out;
     }
   }
   out.push(path);
   return out;
 }
+export const ORDER = "\u0000order";
 
 /**
  * The identity of each item of these lists, if they are lists of items: by `id` or `key` when every
