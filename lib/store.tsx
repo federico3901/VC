@@ -331,10 +331,13 @@ function readJournal(): PendingEntry[] {
 
 /**
  * How much of a company's saves with no answer the journal records: at most `keep` of them (the
- * others as digests); `legacy`: each of them whole for earlier versions too; `vals`: the values of
- * those no longer kept (see Gone).
+ * others as digests); `legacy`: for earlier versions too, each of them whole as far as LEGACY allows
+ * (the latest first; storage is shared with other tabs); `vals`: the values of those no longer kept
+ * (see Gone).
  */
 type Fit = { keep: number; legacy: boolean; vals: boolean };
+// Characters of whole copies for earlier versions, per company, beyond the first save's.
+const LEGACY = 300_000;
 const FITS: Fit[] = [
   { keep: 30, legacy: true, vals: true },
   { keep: 30, legacy: false, vals: true },
@@ -372,8 +375,7 @@ function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[]
     }
   };
   if (write(FITS[0])) return true;
-  // Before this browser's companies were uploaded (or while the server cannot be reached) the list is
-  // the only copy of some of them: it stays.
+  // Before this browser's companies were uploaded the list is the only copy of some of them: it stays.
   if (cacheOnly)
     try {
       localStorage.removeItem(KEY); // rewritten when there is room again
@@ -582,13 +584,23 @@ function recordAttempts(all: Attempt[], data: Startup, fit: Fit): Pick<PendingEn
     if (unset.length) rec.unset = unset;
     return rec;
   });
-  // For earlier versions (which read a try without a copy as carrying exactly `data`): each save, whole
-  // (`legacy`); else, to take less room, the saves that carried exactly `data` and the first one whole.
+  // For earlier versions (which read a try without a copy as carrying exactly `data`, and do not read
+  // `attempts`): the saves that carried exactly `data`, the first one whole and (`legacy`) the others
+  // whole, the latest first, as far as LEGACY allows. One left out is "cannot tell" for them.
+  const whole = new Set<number>([0]);
+  if (fit.legacy) {
+    let room = LEGACY;
+    for (let i = list.length - 1; i > 0; i--)
+      if (list[i].body !== json && list[i].body.length <= room) {
+        whole.add(i);
+        room -= list[i].body.length;
+      }
+  }
   const tries: SaveTry[] = [];
   list.forEach((a, i) => {
     const ids = a.also?.length ? { ids: a.also } : {};
     if (a.body === json) tries.push({ id: a.saveId, ...ids, rev: a.rev });
-    else if (fit.legacy || i === 0) tries.push({ id: a.saveId, ...ids, rev: a.rev, data: JSON.parse(a.body) as Startup });
+    else if (whole.has(i)) tries.push({ id: a.saveId, ...ids, rev: a.rev, data: JSON.parse(a.body) as Startup });
   });
   const last = list[list.length - 1];
   return { attempts, vals, tries, ...(last.body === json ? { sent: true, sentRev: last.rev } : {}) };
@@ -660,9 +672,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       for (const id of pendingDel.current) out.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null });
       return out;
     };
+    // Once this browser's companies were uploaded, the cached list is only a copy of the server's (also
+    // while the server cannot be reached: edits made meanwhile are in the journal).
     let cacheOnly = false;
     try {
-      cacheOnly = !degraded.current && !!localStorage.getItem(SYNCED);
+      cacheOnly = !!localStorage.getItem(SYNCED);
     } catch {}
     if (!writeJournal(entries, others, cacheOnly))
       setSyncError("This browser's storage is full: keep this tab open until your changes are saved.");

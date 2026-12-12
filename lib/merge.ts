@@ -147,14 +147,14 @@ export function ownBase(base: Json, theirs: Json, sent: Json[]): Json {
   // Items our saves added (in the server copy, so one went through), placed as there. A library key
   // metric may also have been added by the server on its own (a sector template filled in when a
   // teammate set another metric): its empty values there are then not filled in yet. (Custom metrics
-  // are not in templates.)
+  // are not in templates; a template's values are empty, never 0, so a 0 there was set on purpose.)
   const byKey = ids.kind === "field" && ![b, theirs, ...lists].every((l) => keyed(l, "id"));
   theirs.forEach((t, i) => {
     const id = ids[1][i];
     if (out.some(([x]) => x === id) || !sentById.has(id)) return;
     const sl = sentById.get(id)!;
     const shared = byKey && !id.startsWith("custom:");
-    const v = ownBase(shared ? blankBase(sl[sl.length - 1], t) : undefined, t, sl);
+    const v = ownBase(shared ? blankBase(sl[sl.length - 1], t, false) : undefined, t, sl);
     if (v === undefined) return; // nothing of it is known to be ours (or not filled in)
     const prev = ids[1].slice(0, i).reverse().find((x) => out.some(([y]) => y === x));
     out.splice(prev ? out.findIndex(([y]) => y === prev) + 1 : 0, 0, [id, v]);
@@ -195,20 +195,23 @@ function unique(ids: string[]): string[] {
 // Not filled in: nothing at all, then a 0 or false (often a default, but a typed 0 beats an empty value).
 const empty = (v: Json) => v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length) || (isObj(v) && !Object.keys(v).length);
 const unset = (v: Json) => v === 0 || v === false;
-/** For an item both sides added: a base in which empty values count as "not filled in yet". */
-function blankBase(m: Json, t: Json): Json {
+/**
+ * For an item both sides added: a base in which empty values count as "not filled in yet" (and, with
+ * `zeros`, then a 0 or false).
+ */
+function blankBase(m: Json, t: Json, zeros = true): Json {
   if (isObj(m) && isObj(t)) {
     const out: Item = {};
     for (const k of new Set([...Object.keys(m), ...Object.keys(t)])) {
-      const b = blankBase(m[k], t[k]);
+      const b = blankBase(m[k], t[k], zeros);
       if (b !== undefined) out[k] = b;
     }
     return out;
   }
   if (empty(m)) return m;
   if (empty(t)) return t;
-  if (unset(m)) return m;
-  if (unset(t)) return t;
+  if (zeros && unset(m)) return m;
+  if (zeros && unset(t)) return t;
   return undefined;
 }
 
