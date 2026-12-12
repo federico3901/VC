@@ -115,9 +115,9 @@ export function TopBar() {
             <div className="sync-pop" role="dialog">
               {syncError ? (
                 <>
-                  <strong>Why the cloud is not in use</strong>
+                  <strong>{backend === "supabase" ? "Saving issue" : sync === "error" ? "Your latest changes are not saved" : "Why the cloud is not in use"}</strong>
                   <p>{syncError}</p>
-                  <p className="muted">Your changes are kept in this browser meanwhile.</p>
+                  {backend === "local" && sync !== "error" && <p className="muted">Your changes are kept in this browser meanwhile.</p>}
                 </>
               ) : backend === "supabase" ? (
                 <p>Data is saved in Supabase and shared with everyone who signs in.</p>

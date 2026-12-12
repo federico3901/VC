@@ -311,6 +311,67 @@ function freshId(id: string, taken: Set<string>) {
   }
 }
 
+// A note added by hand or by Claude, and the one a new company starts with, get a random id: two
+// copies that share one (or the Notion page they were imported from) are copies of one company.
+const RANDOM_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function marks(s: Startup | null | undefined): string[] {
+  if (!s || typeof s !== "object") return [];
+  const out = Array.isArray(s.notes) ? s.notes.map((n) => n?.id).filter((x): x is string => typeof x === "string" && RANDOM_ID.test(x)) : [];
+  if (typeof s.notionPageId === "string" && s.notionPageId) out.push(`notion:${s.notionPageId}`);
+  return out;
+}
+function sameOrigin(a: Startup | null | undefined, b: Startup | null | undefined) {
+  const m = new Set(marks(a));
+  return marks(b).some((x) => m.has(x));
+}
+
+/** The entry under the id `to` (its copies too). */
+const rekey = (e: PendingEntry, to: string): PendingEntry => ({
+  ...e,
+  id: to,
+  ...(e.data ? { data: { ...e.data, id: to } } : {}),
+  ...(e.base ? { base: { ...e.base, id: to } } : {}),
+});
+
+// Work with no known revision that was never sent: it never reached the server.
+const unsent = (e: PendingEntry) => e.rev == null && !triesOf(e).length;
+const madeHere = (e: PendingEntry) => e.kind === "save" && !e.base && !!e.data && unsent(e);
+
+/**
+ * The work on a company that belongs to another one than `srv`, the server's company with its id
+ * (see replayJournal): a company created here that never left this browser, and the work done on
+ * copies of it (as far as their notes tell, or made after it without a known revision). None when
+ * `srv` is that company (saved after all), or when a save of it may have gone through.
+ */
+function otherCompany(es: PendingEntry[], srv: Startup): PendingEntry[] {
+  const from = es.findIndex(madeHere);
+  if (from < 0 || es.some((e) => e.rev == null && triesOf(e).length)) return [];
+  const made = es.filter(madeHere).map((e) => e.data!);
+  if (made.some((d) => sameOrigin(d, srv))) return [];
+  const moved = es.filter((e, i) => {
+    if (!unsent(e)) return false;
+    if (madeHere(e)) return true;
+    const base = e.kind === "save" ? e.base : null;
+    // A copy of only one of the two tells; otherwise, made after it.
+    const ofSrv = sameOrigin(base, srv);
+    const ofMade = made.some((d) => sameOrigin(base, d));
+    return ofSrv !== ofMade ? ofMade : i >= from;
+  });
+  return moved.some((e) => e.kind === "save" && e.data && same(normalizeStartup(e.data), srv)) ? [] : moved;
+}
+
+/**
+ * Where work never sent that was made on a copy of a company belongs, when the company under its id
+ * is another one: the company in `all` that the copy shares its origin with (e.g. one created here
+ * that an earlier load moved to a new id). Null: where it is.
+ */
+function homeOf(e: PendingEntry, all: Startup[]): string | null {
+  if (e.kind !== "save" || !e.base || !unsent(e) || !marks(e.base).length) return null;
+  const own = all.find((x) => x.id === e.id);
+  if (own && sameOrigin(e.base, own)) return null;
+  return all.find((x) => x.id !== e.id && sameOrigin(e.base, x))?.id ?? null;
+}
+
 /**
  * Ids in use beyond the companies shown: those the server had when this browser last saw it, and
  * those with work not confirmed yet. A new company gets none of them (its list may be incomplete,
@@ -442,7 +503,11 @@ function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[]
  *   always is (it may never have reached the server).
  * - A deletion is applied only if the company is still at the revision that was deleted.
  * - A company created here that never left this browser, under an id the server has, is another
- *   company with the same name: it gets a new id (unique, also against `reserved`).
+ *   company with the same name: it goes, with the work done on it, to the company that shares its
+ *   origin (see sameOrigin) if there is one, else to a new id (unique, also against `reserved`).
+ *   Work never sent made on a copy of a company that is under another id now goes there too.
+ *   `ours`: ids whose server copy came from this browser's list (see the first upload): their work
+ *   stays.
  */
 export function replayJournal(
   entries: PendingEntry[],
@@ -452,34 +517,40 @@ export function replayJournal(
   now: number,
   landed?: Set<string> | null,
   reserved: Iterable<string> = [],
+  ours: Iterable<string> = [],
 ) {
   let list = [...start];
   const saves = new Map<string, { base: Startup | null; rev: number | null; at?: string }>();
   const deletes = new Map<string, number>();
   const age = (e: PendingEntry) => now - (Date.parse(e.at ?? "") || now);
+  const known = [...server, ...list];
+  const kept = new Set(ours);
+  const byAt = (a: PendingEntry, b: PendingEntry) => (a.at ?? "").localeCompare(b.at ?? "");
   const byId = new Map<string, PendingEntry[]>();
-  for (const e of [...entries].sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""))) byId.set(e.id, [...(byId.get(e.id) ?? []), e]);
+  for (const e0 of [...entries].sort(byAt)) {
+    const home = kept.has(e0.id) ? null : homeOf(e0, known);
+    const e = home ? rekey(e0, home) : e0;
+    byId.set(e.id, [...(byId.get(e.id) ?? []), e]);
+  }
   // Created here (no base) and never sent, while the server has a company with that id: made
   // elsewhere meanwhile, or missing from this browser's list when this one was created (e.g. offline,
   // without the cached list). Merging would put this company's data on that one: it is moved, with
-  // the work that followed it here (no known revision, never sent), to a new id. Not when the server
-  // holds exactly one of its copies (it was saved after all), nor when a save of it may have gone.
+  // the work that followed it here (see otherCompany), to the company it shares its origin with (an
+  // earlier load moved it there) or to a new id. Not when the server holds exactly one of its copies
+  // (it was saved after all), nor when a save of it may have gone.
   const taken = new Set([...server.map((x) => x.id), ...list.map((x) => x.id), ...entries.map((e) => e.id), ...reserved]);
-  for (const [id, es] of [...byId]) {
+  for (const id of [...byId.keys()]) {
+    const es = byId.get(id) ?? [];
     const srv = server.find((x) => x.id === id);
-    const unsent = (e: PendingEntry) => e.rev == null && !triesOf(e).length;
-    const from = es.findIndex((e) => e.kind === "save" && !e.base && unsent(e));
-    if (!srv || from < 0 || es.some((e) => e.rev == null && triesOf(e).length)) continue;
-    const moved = es.slice(from).filter(unsent);
-    if (moved.some((e) => e.kind === "save" && e.data && same(normalizeStartup(e.data), srv))) continue;
-    const to = freshId(id, taken);
+    if (!srv || kept.has(id)) continue;
+    const moved = otherCompany(es, srv);
+    if (!moved.length) continue;
+    const made = moved.filter(madeHere).map((e) => e.data!);
+    const to = known.find((x) => x.id !== id && made.some((d) => sameOrigin(d, x)))?.id ?? freshId(id, taken);
     const rest = es.filter((e) => !moved.includes(e));
     if (rest.length) byId.set(id, rest);
     else byId.delete(id);
-    byId.set(
-      to,
-      moved.map((e) => ({ ...e, id: to, ...(e.data ? { data: { ...e.data, id: to } } : {}), ...(e.base ? { base: { ...e.base, id: to } } : {}) })),
-    );
+    byId.set(to, [...(byId.get(to) ?? []), ...moved.map((e) => rekey(e, to))].sort(byAt));
   }
   for (const [id, es] of byId) {
     const srv = server.find((x) => x.id === id);
@@ -561,37 +632,77 @@ export function replayJournal(
  * The cached list `list` with the work in the journal on top (while the server cannot be reached:
  * the list may have been written by a tab that did not have it), as the next successful load will
  * apply it: `you`'s or anyone's, not expired, in the order it was made; per company the newest decides
- * between saving and deleting. A copy shown that is not the cached one takes the revision its work
- * started from, if the cached one had none (`revs`).
+ * between saving and deleting. `revs`: the revisions of the cached copies (a cached copy with one is
+ * the server's). Where both changed, the cached copy's values stay unless the work started from that
+ * revision (the cached copy may be a teammate's later change). A company the cached list does not have
+ * (`cached`: it is the cached list, not a stand-in) was deleted as far as this browser knows: only a
+ * company created here brings it back. A company created here under the id of another one (the
+ * server's, or one that shares no origin with it) is another company (see replayJournal): it is shown
+ * instead of that one, without its revision, unless the cached list has the company it shares its
+ * origin with.
  */
-export function withJournal(list: Startup[], journal: PendingEntry[], you: string | null, now: number, revs: Map<string, number>): Startup[] {
+export function withJournal(list: Startup[], journal: PendingEntry[], you: string | null, now: number, revs: Map<string, number>, cached = true): Startup[] {
+  const byAt = (a: PendingEntry, b: PendingEntry) => (a.at ?? "").localeCompare(b.at ?? "");
   const byId = new Map<string, PendingEntry[]>();
-  for (const e of [...journal].sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""))) {
-    if (now - (Date.parse(e.at ?? "") || now) >= KEEP_DAYS * 86_400_000) continue;
-    if (e.who && e.who !== "team" && you && e.who !== you) continue;
+  for (const e0 of [...journal].sort(byAt)) {
+    if (now - (Date.parse(e0.at ?? "") || now) >= KEEP_DAYS * 86_400_000) continue;
+    if (e0.who && e0.who !== "team" && you && e0.who !== you) continue;
+    const home = homeOf(e0, list);
+    const e = home ? rekey(e0, home) : e0;
     byId.set(e.id, [...(byId.get(e.id) ?? []), e]);
   }
-  let out = [...list];
-  for (const [id, es] of byId) {
-    if (es[es.length - 1].kind === "delete") {
-      out = out.filter((x) => x.id !== id);
-      continue;
-    }
-    let cur = out.find((x) => x.id === id);
-    let rev: number | null = null; // the latest revision this work started from
+  // The company `es` leave (from `start`, the cached copy), or null if deleted.
+  const show = (id: string, es: PendingEntry[], start: Startup | undefined): Startup | null => {
+    if (es[es.length - 1].kind === "delete") return null;
+    const cachedRev = revs.get(id);
+    let cur = start;
     for (const e of es.slice(es.map((x) => x.kind).lastIndexOf("delete") + 1)) {
       if (e.kind !== "save" || !e.data) continue;
       const mine = normalizeStartup(e.data);
       if (mine.sample) continue;
+      if (!cur) {
+        if (!e.base || !cached) cur = mine;
+        continue;
+      }
       const from = e.base ? normalizeStartup(e.base) : normalizeStartup(emptyStartup(id, mine.name));
-      cur = cur ? normalizeStartup(merge3(from, mine, cur)) : mine;
-      if (typeof e.rev === "number") rev = Math.max(rev ?? e.rev, e.rev);
+      const mineWins = cachedRev == null || e.rev === cachedRev;
+      cur = normalizeStartup(mineWins ? merge3(from, mine, cur) : merge3(from, cur, mine));
     }
-    const next = cur;
-    if (!next) continue;
-    if (!revs.has(id) && rev != null) revs.set(id, rev);
+    return cur ?? null;
+  };
+  let out = [...list];
+  const instead = new Map<string, Startup>(); // shown instead of the cached copy (another company)
+  for (const id of [...byId.keys()]) {
+    const es = byId.get(id) ?? [];
+    // The server's company (cached with its revision), or one its notes tell is not the one created here.
+    const copy = list.find((x) => x.id === id);
+    if (!copy || (revs.get(id) == null && !marks(copy).length)) continue;
+    const moved = otherCompany(es, copy);
+    if (!moved.length) continue;
+    const rest = es.filter((e) => !moved.includes(e));
+    const made = moved.filter(madeHere).map((e) => e.data!);
+    const home = list.find((x) => x.id !== id && made.some((d) => sameOrigin(d, x)))?.id;
+    if (home) byId.set(home, [...(byId.get(home) ?? []), ...moved.map((e) => rekey(e, home))].sort(byAt));
+    else {
+      // Shown without the cached copy's revision: work done on it here is that company's.
+      const rev = revs.get(id)!;
+      revs.delete(id);
+      const mine = show(id, moved, undefined);
+      if (mine) instead.set(id, mine);
+      else revs.set(id, rev); // deleted here: the cached copy stays
+    }
+    if (rest.length && !instead.has(id)) byId.set(id, rest);
+    else byId.delete(id);
+  }
+  for (const [id, es] of byId) {
+    const next = show(id, es, out.find((x) => x.id === id));
+    if (!next) {
+      if (es[es.length - 1].kind === "delete") out = out.filter((x) => x.id !== id);
+      continue;
+    }
     out = out.some((x) => x.id === id) ? out.map((x) => (x.id === id ? next : x)) : [next, ...out];
   }
+  for (const [id, mine] of instead) out = out.map((x) => (x.id === id ? mine : x));
   return out;
 }
 
@@ -738,6 +849,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const who = useRef<string | null>(null); // the signed-in account, from the initial load
   const journaling = useRef(false); // on with Supabase, also while it could not be reached at load
   const degraded = useRef(false); // Supabase is set up but could not be reached at page load
+  const cloudDown = useRef<string | null>(null); // why (shown while degraded)
+  const journalFull = useRef(false); // the journal could not be written last time
   const keyByOthers = useRef(false); // the cached list (and its revisions) was last written by another tab
   const revsTick = useRef(0); // counts updates of `revs`
   const keyChecked = useRef(-1); // `revsTick` when that list was last compared with this tab's (see freshenKey)
@@ -790,12 +903,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try {
       cacheOnly = !!localStorage.getItem(SYNCED);
     } catch {}
-    if (!writeJournal(entries, others, cacheOnly))
+    if (!writeJournal(entries, others, cacheOnly)) {
+      journalFull.current = true;
+      // Without the server, nothing else keeps them: the change is not saved.
+      if (degraded.current) setSync("error");
       setSyncError(
         degraded.current
           ? "This browser's storage is full and the server cannot be reached: copy your latest changes somewhere safe before closing this tab."
           : "This browser's storage is full: keep this tab open until your changes are saved.",
       );
+    } else if (journalFull.current) {
+      journalFull.current = false;
+      if (degraded.current) {
+        setSync("idle");
+        setSyncError(cloudDown.current);
+      }
+    }
     // Revisions as confirmed so far (also after a save, which changes no company here): an offline
     // deletion later applies only to the copy that was seen. They go with the cached list: not while
     // it is another tab's (see freshenKey).
@@ -839,26 +962,55 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             firstTime = !localStorage.getItem(SYNCED);
           } catch {}
           // One whose id the server already has is another company with the same name: it goes under a
-          // new id, unless it is that very copy or this browser saw that company on the server before
-          // (its copy here is then a cached one).
+          // new id, unless it is that very copy, a copy of it (see sameOrigin), or this browser saw that
+          // company on the server before (its copy here is then a cached one). One the server already
+          // has under another id (an earlier upload whose answer never came) is not uploaded again.
+          // `renamed`: the id each of them has on the server, for this browser's work on it.
           const onlyLocal: Startup[] = [];
+          const renamed = new Map<string, string>();
           if (firstTime) {
             const seen = new Set<string>();
             try {
               for (const id of Object.keys(JSON.parse(localStorage.getItem(REVS) || "{}") ?? {})) seen.add(id);
             } catch {}
-            const taken = new Set([...ids, ...(local ?? []).map((s) => s.id)]);
+            const work = readJournal();
+            const taken = new Set([...ids, ...(local ?? []).map((s) => s.id), ...seen, ...work.map((e) => e.id)]);
             for (const s of local ?? []) {
               if (s.sample) continue;
               const srv = server.find((x) => x.id === s.id);
-              if (!srv) onlyLocal.push(s);
-              else if (!seen.has(s.id) && !same(s, srv)) onlyLocal.push({ ...s, id: freshId(s.id, taken) });
+              if (srv && (seen.has(s.id) || same(s, srv) || sameOrigin(s, srv))) continue;
+              // Its copies: this one, and those this browser's work on it (never sent) started from and made.
+              const ofIt = (e: PendingEntry) => e.id === s.id && unsent(e) && !(srv && sameOrigin(e.base ?? e.data, srv));
+              const copies = [s, ...work.filter(ofIt).flatMap((e) => [e.base, e.data]).filter((c): c is Startup => !!c).map(normalizeStartup)];
+              const twin = server.find((x) => x.id !== s.id && copies.some((c) => sameOrigin(c, x) || same({ ...c, id: x.id }, x)));
+              if (twin) renamed.set(s.id, twin.id);
+              else if (!srv) onlyLocal.push(s);
+              else {
+                const to = freshId(s.id, taken);
+                renamed.set(s.id, to);
+                onlyLocal.push({ ...s, id: to });
+              }
             }
           }
           if (onlyLocal.length) await api("/api/dossiers", { method: "POST", body: JSON.stringify({ dossiers: onlyLocal }) });
-          try {
-            localStorage.setItem(SYNCED, new Date().toISOString());
-          } catch {}
+          const markSynced = () => {
+            try {
+              localStorage.setItem(SYNCED, new Date().toISOString());
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          if (!markSynced() && firstTime) {
+            // No room for the mark. This browser's list is on the server now, so the cached list makes
+            // room (it is written again when there is room): without the mark, the next visit would
+            // upload it again.
+            try {
+              localStorage.removeItem(KEY);
+            } catch {}
+            if (!markSynced())
+              setSyncError("This browser's storage is full or blocked, so it cannot remember that its companies were uploaded: free some space, or a later visit may upload copies of them again.");
+          }
           let list = [...server, ...onlyLocal];
           // Work an earlier visit left unconfirmed (closed tab, ended session, outage): merge it into
           // the current server copy and save it. Only the same account's work is replayed; another
@@ -880,7 +1032,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const keep = journal.filter((e) => ofLiveTab(e) || (!expired(e) && !mineToReplay(e)));
           // Only a receipt is proof: a save without one is "cannot tell" (receipts are written after the save).
           const landed = Array.isArray(json.landed) ? new Set<string>(json.landed.filter((x: unknown) => typeof x === "string")) : null;
-          const r = replayJournal(replay, list, server, json.revs, now, landed, journal.map((e) => e.id));
+          // This browser's work on a local company uploaded under another id goes with it (not work that
+          // started from the server's company with the old id).
+          const moveWith = (e: PendingEntry) => {
+            const to = renamed.get(e.id);
+            if (!to || !unsent(e)) return e;
+            const srv = server.find((x) => x.id === e.id);
+            return srv && sameOrigin(e.kind === "save" ? (e.base ?? e.data) : null, srv) ? e : rekey(e, to);
+          };
+          const r = replayJournal(replay.map(moveWith), list, server, json.revs, now, landed, journal.map((e) => e.id), renamed.values());
           list = r.list;
           for (const [id, s] of r.saves) {
             dirty.current.add(id);
@@ -911,11 +1071,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // Supabase configured but unreachable / table missing: keep working locally and say why.
         // Edits made meanwhile go to the journal and are saved after the next successful load.
         setSyncError((e as Error).message);
+        cloudDown.current = (e as Error).message;
         degraded.current = true;
         journaling.current = true;
         try {
           who.current = localStorage.getItem(YOU);
         } catch {}
+        // Only the cached revisions, with the copies they belong to: not the server's from a load that
+        // failed after reading them (e.g. an upload with no answer), whose copies are not shown.
+        revs.current.clear();
+        bases.current.clear();
+        hasRevs.current = false;
         for (const [id, rev] of cachedRevs) revs.current.set(id, rev);
       }
       // Without a cached list: the sample companies, unless this browser already used the server (its
@@ -927,7 +1093,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       let shown = local ?? (synced ? [] : sampleStartups());
       // The cached list may have been written by another tab that did not have this browser's
       // unconfirmed work: it is shown on top, as the next successful load will apply it.
-      if (degraded.current) shown = withJournal(shown, readJournal(), who.current, Date.now(), revs.current);
+      if (degraded.current) shown = withJournal(shown, readJournal(), who.current, Date.now(), revs.current, !!local);
       setStartups(shown);
       setBackend("local");
       setReady(true);
@@ -936,6 +1102,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // ---- local cache and journal ----
   const cacheFull = useRef(false); // without Supabase: the last change could not be stored
+  // Without Supabase: companies changed since the cached list was last written, with the copy before
+  // the first of those changes (null: created). Until it is written they exist only in this tab.
+  const unstored = useRef(new Map<string, Startup | null>());
+  const followed = useRef<Startup[] | null>(null); // the list just taken from another tab
   // With Supabase, another tab may have written the cached list with an older copy of a company than
   // this tab has (it loaded just before a save of this tab went through); a later visit without the
   // server would show and edit that copy. After a refresh or a save, this tab puts in it its own copy
@@ -980,11 +1150,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
   useEffect(() => {
     adopting.current = false;
+    const following = startups === followed.current;
+    followed.current = null;
     if (!ready) return;
     try {
       const next = JSON.stringify(startups);
-      if (localStorage.getItem(KEY) !== next) localStorage.setItem(KEY, next);
+      // Without the server, a tab that just took another tab's list leaves it as written: what it adds
+      // is its own unconfirmed work, which is in the journal (writing it back, the two tabs would take
+      // turns at it forever).
+      if (!(following && degraded.current) && localStorage.getItem(KEY) !== next) localStorage.setItem(KEY, next);
       keyByOthers.current = false;
+      unstored.current.clear();
       if (cacheFull.current) {
         cacheFull.current = false;
         setSync("idle");
@@ -1029,10 +1205,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const incoming: Startup[] = parsed.map(normalizeStartup);
         setStartups((all) => {
           const mine = (id: string) => pending.current.has(id);
-          const next = incoming
-            .filter((s) => !pendingDel.current.has(s.id))
-            .map((s) => (mine(s.id) ? (all.find((x) => x.id === s.id) ?? s) : s));
-          for (const s of all) if (mine(s.id) && !next.some((x) => x.id === s.id)) next.unshift(s);
+          // A change not stored yet (plain local mode) is merged with the other tab's copy (this tab's
+          // wins where both changed); deleted here, it stays deleted unless the other tab changed it;
+          // created here while the other tab created one with the same id, both stay.
+          const taken = new Set([...incoming.map((x) => x.id), ...all.map((x) => x.id)]);
+          const merged = (s: Startup): Startup[] => {
+            const here = all.find((x) => x.id === s.id);
+            if (!unstored.current.has(s.id)) return [mine(s.id) ? (here ?? s) : s];
+            const base = unstored.current.get(s.id) ?? null;
+            if (!here) return base && same(s, base) ? [] : [s];
+            if (!base) return same(s, here) ? [here] : [here, { ...s, id: freshId(s.id, taken) }];
+            return [normalizeStartup(merge3(base, here, s))];
+          };
+          const next = incoming.filter((s) => !pendingDel.current.has(s.id)).flatMap(merged);
+          const keep = (id: string) => mine(id) || unstored.current.has(id);
+          for (const s of all) if (keep(s.id) && !next.some((x) => x.id === s.id)) next.unshift(s);
+          followed.current = next;
           return next;
         });
       } catch {}
@@ -1293,6 +1481,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           pendingRev.current.set(id, before ? (revs.current.get(id) ?? null) : null);
         }
         pendingDel.current.delete(id);
+      } else if (!unstored.current.has(id)) {
+        // `latest` still holds the copy from before this edit.
+        unstored.current.set(id, latest.current.find((x) => x.id === id) ?? null);
       }
     },
     [remote, schedule],
@@ -1317,6 +1508,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           pendingDel.current.add(id);
           delRev.current.set(id, revs.current.get(id) ?? null);
         }
+      } else if (!unstored.current.has(id)) {
+        unstored.current.set(id, latest.current.find((x) => x.id === id) ?? null);
       }
     },
     [remote],
