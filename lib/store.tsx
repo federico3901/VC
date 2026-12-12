@@ -318,13 +318,14 @@ function readCachedRevs(raw: string | null): Map<string, number> {
 }
 
 // Journal entries a load replayed: "tab|id|kind" -> [the entry's time, when it was replayed, a digest
-// of its copy, the same whatever its id (copyDigest)]. Kept KEEP_DAYS; versions before b0bb3b2 do not
-// read it, those since read the first three (the third in the format they write).
+// of its copy, the same whatever its id (copyDigest), 1 once that load's save of it was confirmed].
+// Kept KEEP_DAYS; versions before b0bb3b2 do not read it, those since read the first three (the third
+// in the format they write; they drop the fifth when they write it, which only forgets a confirmation).
 const TAKEN = `${KEY}.taken`;
 const takenKey = (e: PendingEntry) => `${e.tab}|${e.id}|${e.kind}`;
 // A copy of a company as a digest, whatever its id.
 const copyDigest = (s: Startup | null | undefined) => digest(s ? { ...normalizeStartup(s), id: "" } : null);
-type Taken = [string, number, string?, string?];
+type Taken = [string, number, string?, string?, 1?];
 function readTaken(now: number): Record<string, Taken> {
   const out: Record<string, Taken> = {};
   try {
@@ -332,14 +333,49 @@ function readTaken(now: number): Record<string, Taken> {
     if (j && typeof j === "object" && !Array.isArray(j))
       for (const [k, v] of Object.entries(j))
         if (Array.isArray(v) && typeof v[0] === "string" && typeof v[1] === "number" && now - v[1] < KEEP_DAYS * 86_400_000)
-          out[k] = typeof v[2] === "string" ? (typeof v[3] === "string" ? [v[0], v[1], v[2], v[3]] : [v[0], v[1], v[2]]) : [v[0], v[1]];
+          out[k] =
+            typeof v[2] === "string"
+              ? typeof v[3] === "string"
+                ? v[4] === 1
+                  ? [v[0], v[1], v[2], v[3], 1]
+                  : [v[0], v[1], v[2], v[3]]
+                : [v[0], v[1], v[2]]
+              : [v[0], v[1]];
   } catch {}
   return out;
 }
-// Did a load replay `w`, the copy this tab last wrote to the journal for the company `id` (see TAKEN)?
+// Did a load replay `w`, the copy this tab last wrote to the journal for the company `id`, and get
+// its save confirmed (see TAKEN)? Only then is that copy on the server.
 function rebased(id: string, w: { at: string; data: Startup }, taken: Record<string, Taken>) {
   const r = taken[`${thisTab()}|${id}|save`];
-  return !!r && r[0] >= w.at && r[2] === digest(w.data);
+  return !!r && r[4] === 1 && r[0] >= w.at && r[2] === digest(w.data);
+}
+// The copy of the company `id` this tab wrote to the journal that a load replayed and saved (see
+// rebased), once it was found to be (`to`): the work typed since is an edit of it.
+function replayedCopy(id: string, written: Map<string, { at: string; data: Startup }>, to: Map<string, Startup>, taken?: Record<string, Taken>) {
+  const w = written.get(id);
+  if (w && rebased(id, w, taken ?? readTaken(Date.now()))) to.set(id, w.data);
+  return to.get(id);
+}
+// A load's save of the work it took over (`took`, see PendingEntry.took) was confirmed: so is each
+// entry's replay recorded in TAKEN (that very one: not a later replay of a newer copy of it).
+function confirmTaken(took: Took[] | undefined) {
+  if (!took?.length) return;
+  const taken = readTaken(Date.now());
+  let changed = false;
+  const walk = (t: Took, depth: number) => {
+    if (!t || typeof t !== "object") return;
+    const r = taken[`${t.tab}|${t.id}|save`];
+    if (r && typeof r[2] === "string" && typeof r[3] === "string" && r[4] !== 1 && !!t.at && r[0] === t.at) {
+      taken[`${t.tab}|${t.id}|save`] = [r[0], r[1], r[2], r[3], 1];
+      changed = true;
+    }
+    if (depth < 8 && Array.isArray(t.took)) for (const u of t.took) walk(u, depth + 1);
+  };
+  for (const t of took) walk(t, 0);
+  try {
+    if (changed) localStorage.setItem(TAKEN, JSON.stringify(taken));
+  } catch {}
 }
 function writeTaken(taken: Record<string, Taken>, replayed: PendingEntry[], now: number) {
   for (const e of replayed) {
@@ -1234,6 +1270,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // The copy this tab last wrote to the journal per company (see rebased), and the companies this
   // page's load saves as new, with their GONE_MADE marks, dropped once that save is confirmed.
   const written = useRef(new Map<string, { at: string; data: Startup }>());
+  const rebasedTo = useRef(new Map<string, Startup>()); // see replayedCopy
   const dropMade = useRef(new Map<string, string[]>());
   const madeAt = useRef(new Map<string, number>()); // companies created in this tab without the server: when
   const who = useRef<string | null>(null); // the signed-in account, from the initial load
@@ -1279,10 +1316,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       for (const id of [...pending.current.keys()].sort((a, b) => at(b).localeCompare(at(a)))) {
         const data = latest.current.find((x) => x.id === id);
         if (!data) continue;
-        // A load replayed the copy this tab last wrote (its entry went to the server meanwhile): what
-        // is typed from now on is an edit of that copy, not of the older one this work started from.
+        // A load replayed the copy this tab last wrote and saved it: what is typed from now on is an
+        // edit of that copy, not of the older one this work started from.
         const w = written.current.get(id);
-        if (w && rebased(id, w, (taken ??= readTaken(Date.now())))) pending.current.set(id, w.data);
+        if (w && rebased(id, w, (taken ??= readTaken(Date.now())))) {
+          pending.current.set(id, w.data);
+          rebasedTo.current.set(id, w.data);
+        }
         written.current.set(id, { at: editedAt.current.get(id) ?? now, data });
         const base = pending.current.get(id) ?? null;
         // Saves that may go (or have gone) through without this page seeing the answer.
@@ -1469,7 +1509,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             return srv && sameNote(e.kind === "save" ? (e.base ?? e.data) : null, srv) ? e : rekey(e, to);
           };
           const replayedAs = new Map(Object.entries(taken).flatMap(([k, v]) => (v[3] ? [[k, v[3]] as [string, string]] : [])));
-          const goneMade = new Set(Object.keys(readGoneMade(now)));
+          let goneMade = new Set(Object.keys(readGoneMade(now)));
+          // A company whose GONE_MADE marks are kept reached the server after all (the server has a copy
+          // of it, or a receipt confirms a save of it in the journal, e.g. one whose answer was lost): it
+          // can be deleted there now, so old work no longer brings it back.
+          if (goneMade.size) {
+            const held = (s: Startup | null | undefined) => marks(s).some((m) => goneMade.has(m));
+            const proof = [
+              ...server.filter(held),
+              ...journal.filter((e) => e.kind === "save" && triesOf(e).some((t) => idsOf(t).some((i) => landed?.has(i)))).flatMap((e) => [e.base, e.data]),
+            ];
+            const up = proof.length ? [...family(proof, journal, true)].filter((m) => goneMade.has(m)) : [];
+            if (up.length) {
+              noteGoneMade(up, now, true);
+              goneMade = new Set(Object.keys(readGoneMade(now)));
+            }
+          }
           const r = replayJournal(replay.map(moveWith), list, server, json.revs, now, landed, journal.map((e) => e.id), renamed.values(), replayedAs, goneMade);
           list = r.list;
           // A company this load saves as new is on the server once that save is confirmed (see GONE_MADE).
@@ -1755,13 +1810,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // React runs the update. Same for saves of ours that got no answer (see settle).
     const baseOf = new Map(list.map((t) => [t.id, bases.current.get(t.id)]));
     const triesFor = new Map(list.map((t) => [t.id, unsure.current.get(t.id)]));
+    // A load replayed and saved the copy this tab last wrote (see rebased): the work starts from it.
+    const ours = list.filter((t) => pending.current.has(t.id));
+    const taken = ours.length && (written.current.size || rebasedTo.current.size) ? readTaken(Date.now()) : undefined;
+    const replayedFor = new Map<string, Startup>();
+    for (const t of taken ? ours : []) {
+      const c = replayedCopy(t.id, written.current, rebasedTo.current, taken);
+      if (!c) continue;
+      replayedFor.set(t.id, c);
+      rebasedTo.current.delete(t.id);
+      written.current.delete(t.id);
+    }
     adopting.current = true;
     setStartups((cur) => {
       let next = [...cur];
       for (const theirs of list) {
         const i = next.findIndex((x) => x.id === theirs.id);
         if (i >= 0 && pending.current.has(theirs.id)) {
-          const { landed, unsureOnly } = settle(triesFor.get(theirs.id), theirs, receipts);
+          const replayed = replayedFor.get(theirs.id);
+          const { landed, unsureOnly } = replayed ? { landed: normalizeStartup(replayed), unsureOnly: false } : settle(triesFor.get(theirs.id), theirs, receipts);
           const base = landed ?? parse(baseOf.get(theirs.id)) ?? normalizeStartup(emptyStartup(theirs.id, next[i].name));
           next[i] = normalizeStartup(
             unsureOnly ? merge3(ownBase(base, theirs, sentCopies(triesFor.get(theirs.id), theirs)) as Startup, theirs, next[i]) : merge3(base, next[i], theirs),
@@ -1788,10 +1855,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // ---- push changes to Supabase (debounced, per dossier) ----
-  const saveOne = useCallback(async (id: string) => {
+  // True: the server has this page's copy (saved, or it already held all of it); false: not saved.
+  const saveOne = useCallback(async (id: string): Promise<boolean> => {
     let s = latest.current.find((x) => x.id === id);
     for (let attempt = 0; s && attempt < 4; attempt++) {
-      if (pendingDel.current.has(id)) return; // deleted here meanwhile: do not bring it back
+      if (pendingDel.current.has(id)) return false; // deleted here meanwhile: do not bring it back
       const rev = revs.current.get(id);
       // Known revision: save only if unchanged since. Unknown (a company created here): create it
       // only if nobody created the same one meanwhile (e.g. Claude adding the same company).
@@ -1836,7 +1904,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (typeof json.rev === "number") revs.current.set(id, json.rev);
         revsTick.current++;
         unsure.current.delete(id);
-        return;
+        return true;
       }
       if (res.status >= 500) maybe();
       if (res.status !== 409 || !json.conflict) throw new Error(json.error ?? `HTTP ${res.status}`);
@@ -1852,17 +1920,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const tries = unsure.current.get(id);
       let { landed, unsureOnly } = settle(tries, theirs);
       if (unsureOnly) ({ landed, unsureOnly } = settle(tries, theirs, await receiptsFor(id, tries)));
-      // A load replayed the copy this tab last wrote to the journal: it went through.
-      const w = written.current.get(id);
-      if (!landed && w && rebased(id, w, readTaken(Date.now()))) {
-        landed = normalizeStartup(w.data);
+      // A load replayed the copy this tab last wrote to the journal and saved it: it went through.
+      const replayed = replayedCopy(id, written.current, rebasedTo.current);
+      rebasedTo.current.delete(id);
+      if (replayed) written.current.delete(id);
+      if (!landed && replayed) {
+        landed = normalizeStartup(replayed);
         unsureOnly = false;
       }
       // Read only now: what was typed while the receipts were asked for is part of it.
-      if (pendingDel.current.has(id)) return;
+      if (pendingDel.current.has(id)) return false;
       const base = bases.current.get(id);
       const mine = latest.current.find((x) => x.id === id);
-      if (!mine) return; // deleted here meanwhile
+      if (!mine) return false; // deleted here meanwhile
       // Created on both sides at once: what each side filled in is kept (this browser wins ties).
       const from = landed ?? (base ? JSON.parse(base) : rev == null ? normalizeStartup(emptyStartup(id, mine.name)) : theirs);
       const merged = normalizeStartup(unsureOnly ? merge3(ownBase(from, theirs, sentCopies(tries, theirs)) as Startup, theirs, mine) : merge3(from, mine, theirs));
@@ -1879,10 +1949,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       latest.current = latest.current.map((x) => (x.id === id ? merged : x));
       // An update made here but not yet rendered (e.g. a Notion sync) is merged in, not replaced.
       setStartups((all) => all.map((x) => (x.id !== id ? x : x === mine ? merged : normalizeStartup(merge3(mine, x, merged)))));
-      if (same(merged, theirs)) return; // nothing of ours left to save
+      // Nothing of ours left to save (not "saved" where it could not be told whether ours went through).
+      if (same(merged, theirs)) return !unsureOnly;
       s = merged;
     }
     if (s) throw new Error("This company keeps changing elsewhere; your edit will be retried.");
+    return false;
   }, []);
 
   // The session ended while edits were waiting: they stay in the journal for after the next sign-in.
@@ -1919,9 +1991,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const done = new Set<string>();
     let failed = false;
     const up = async (id: string) => {
-      await saveOne(id);
+      const saved = await saveOne(id);
       done.add(id);
       written.current.delete(id);
+      rebasedTo.current.delete(id);
+      // The work this load took over is on the server: the tabs it came from may build on it (see rebased).
+      if (saved) confirmTaken(tookOver.current.get(id));
       const made = dropMade.current.get(id);
       if (made && !pendingDel.current.has(id)) {
         dropMade.current.delete(id);
@@ -2036,6 +2111,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       fieldAt.current.delete(id);
       tookOver.current.delete(id);
       written.current.delete(id);
+      rebasedTo.current.delete(id);
       if (remote) {
         dirty.current.delete(id);
         deleted.current.add(id);
