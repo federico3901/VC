@@ -374,15 +374,15 @@ function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[]
       return false;
     }
   };
-  // Copies for earlier versions only where there is room anyway; then the cached list is given up
-  // before less is recorded. Before this browser's companies were uploaded the list is the only copy
-  // of some of them: it stays.
-  if (write(FITS[0]) || write(FITS[1])) return true;
+  // The cached list is given up before less is recorded (copies for earlier versions are bounded by
+  // LEGACY). Before this browser's companies were uploaded the list is the only copy of some of them:
+  // it stays.
+  if (write(FITS[0])) return true;
   if (cacheOnly)
     try {
       localStorage.removeItem(KEY); // rewritten when there is room again
     } catch {}
-  return FITS.slice(1).some(write);
+  return FITS.some(write);
 }
 
 /**
@@ -681,7 +681,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       cacheOnly = !!localStorage.getItem(SYNCED);
     } catch {}
     if (!writeJournal(entries, others, cacheOnly))
-      setSyncError("This browser's storage is full: keep this tab open until your changes are saved.");
+      setSyncError(
+        degraded.current
+          ? "This browser's storage is full and the server cannot be reached: copy your latest changes somewhere safe before closing this tab."
+          : "This browser's storage is full: keep this tab open until your changes are saved.",
+      );
     // Revisions as confirmed so far (also after a save, which changes no company here): an offline
     // deletion later applies only to the copy that was seen.
     if (backendRef.current === "supabase") cacheRevs(latest.current, revs.current);
@@ -787,7 +791,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         } catch {}
         for (const [id, rev] of cachedRevs) revs.current.set(id, rev);
       }
-      setStartups(local ?? sampleStartups());
+      // Without a cached list: the sample companies, unless this browser already used the server (its
+      // companies are there; samples edited now would be saved to it later).
+      let synced = false;
+      try {
+        synced = degraded.current && !!localStorage.getItem(SYNCED);
+      } catch {}
+      setStartups(local ?? (synced ? [] : sampleStartups()));
       setBackend("local");
       setReady(true);
     })();
@@ -799,7 +809,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try {
       const next = JSON.stringify(startups);
       if (localStorage.getItem(KEY) !== next) localStorage.setItem(KEY, next);
-    } catch {}
+    } catch {
+      // Not rewritten (storage full): once this browser's companies were uploaded it is only a cache,
+      // and an outdated one must not be shown (and edited) on a later visit without the server.
+      try {
+        if (journaling.current && localStorage.getItem(SYNCED)) localStorage.removeItem(KEY);
+      } catch {}
+    }
     persist();
   }, [startups, ready, persist]);
 
