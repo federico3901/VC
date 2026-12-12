@@ -50,7 +50,9 @@ function mergeValue(base: Json, mine: Json, theirs: Json): Json {
         const rows = ids.kind === "row";
         // Rows: one an older version left without a rid, edited, is matched to its original by name.
         const side = (list: Json[], i: number) => (rows ? byName(eb, entries(list, ids[i])) : entries(list, ids[i]));
-        return mergeItems(eb, side(mine, 1), side(theirs, 2));
+        // Key metrics (by key): a 0 there was set on purpose (templates and new rows are empty).
+        const byKey = ids.kind === "field" && ![b, mine, theirs].every((l) => keyed(l, "id"));
+        return mergeItems(eb, side(mine, 1), side(theirs, 2), !byKey);
       }
       if ([...b, ...mine, ...theirs].every(isPrimitive)) return mergeSet(b, mine, theirs);
     }
@@ -222,14 +224,14 @@ const withoutRid = (v: Json): Json => {
 };
 
 /** Items with an identity: merged one by one (see the header). */
-function mergeItems(base: Entry[], mine: Entry[], theirs: Entry[]): Json[] {
+function mergeItems(base: Entry[], mine: Entry[], theirs: Entry[], zeros: boolean): Json[] {
   const B = new Map(base);
   const M = new Map(mine);
   const T = new Map(theirs);
   const kept = new Map<string, Json>();
   for (const [id, m] of mine) {
     const b = B.get(id);
-    if (T.has(id)) kept.set(id, mergeValue(B.has(id) ? b : blankBase(m, T.get(id)), m, T.get(id)));
+    if (T.has(id)) kept.set(id, mergeValue(B.has(id) ? b : blankBase(m, T.get(id), zeros), m, T.get(id)));
     else if (!B.has(id) || !same(m, b)) kept.set(id, m); // I added it, or changed it after they removed it
     // else: they removed it and I did not touch it → dropped
   }

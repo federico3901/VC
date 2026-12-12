@@ -332,11 +332,11 @@ function readJournal(): PendingEntry[] {
 /**
  * How much of a company's saves with no answer the journal records: at most `keep` of them (the
  * others as digests); `legacy`: for earlier versions too, each of them whole as far as LEGACY allows
- * (the latest first; storage is shared with other tabs); `vals`: the values of those no longer kept
- * (see Gone).
+ * (for all companies together, the latest first; storage is shared with other tabs); `vals`: the
+ * values of those no longer kept (see Gone).
  */
 type Fit = { keep: number; legacy: boolean; vals: boolean };
-// Characters of whole copies for earlier versions, per company, beyond the first save's.
+// Characters of whole copies for earlier versions in a tab's journal, beyond each company's first save.
 const LEGACY = 300_000;
 const FITS: Fit[] = [
   { keep: 30, legacy: true, vals: true },
@@ -374,13 +374,15 @@ function writeJournal(mine: (fit: Fit) => PendingEntry[], others: PendingEntry[]
       return false;
     }
   };
-  if (write(FITS[0])) return true;
-  // Before this browser's companies were uploaded the list is the only copy of some of them: it stays.
+  // Copies for earlier versions only where there is room anyway; then the cached list is given up
+  // before less is recorded. Before this browser's companies were uploaded the list is the only copy
+  // of some of them: it stays.
+  if (write(FITS[0]) || write(FITS[1])) return true;
   if (cacheOnly)
     try {
       localStorage.removeItem(KEY); // rewritten when there is room again
     } catch {}
-  return FITS.some(write);
+  return FITS.slice(1).some(write);
 }
 
 /**
@@ -554,7 +556,7 @@ function patchOf(a: Attempt, data: Record<string, unknown>, dataKeys: Record<str
 }
 
 /** The journal's record of a company's saves with no answer (see Fit). */
-function recordAttempts(all: Attempt[], data: Startup, fit: Fit): Pick<PendingEntry, "attempts" | "vals" | "tries" | "sent" | "sentRev"> {
+function recordAttempts(all: Attempt[], data: Startup, fit: Fit, room = { left: LEGACY }): Pick<PendingEntry, "attempts" | "vals" | "tries" | "sent" | "sentRev"> {
   if (!all.length) return {};
   const { keep } = fit;
   const json = JSON.stringify(data);
@@ -589,11 +591,10 @@ function recordAttempts(all: Attempt[], data: Startup, fit: Fit): Pick<PendingEn
   // whole, the latest first, as far as LEGACY allows. One left out is "cannot tell" for them.
   const whole = new Set<number>([0]);
   if (fit.legacy) {
-    let room = LEGACY;
     for (let i = list.length - 1; i > 0; i--)
-      if (list[i].body !== json && list[i].body.length <= room) {
+      if (list[i].body !== json && list[i].body.length <= room.left) {
         whole.add(i);
-        room -= list[i].body.length;
+        room.left -= list[i].body.length;
       }
   }
   const tries: SaveTry[] = [];
@@ -661,13 +662,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
     const entries = (fit: Fit) => {
       const out: PendingEntry[] = [];
+      const room = { left: LEGACY }; // shared by all companies
       for (const [id, base] of pending.current) {
         const data = latest.current.find((x) => x.id === id);
         if (!data) continue;
         // Saves that may go (or have gone) through without this page seeing the answer.
         const fl = inflight.current.get(id);
         const attempts = [...(unsure.current.get(id) ?? []), ...(fl ? [fl] : [])];
-        out.push({ ...stamp(id), ...recordAttempts(attempts, data, fit), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
+        out.push({ ...stamp(id), ...recordAttempts(attempts, data, fit, room), kind: "save", data, base, rev: pendingRev.current.get(id) ?? null });
       }
       for (const id of pendingDel.current) out.push({ ...stamp(id), kind: "delete", rev: delRev.current.get(id) ?? null });
       return out;
