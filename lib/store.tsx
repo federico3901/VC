@@ -1061,13 +1061,20 @@ export function replayJournal(
         if (tries.length && !sent) from = ownBase(from, cur, [...tries.map((t) => (t.data ? normalizeStartup(t.data) : mine)), ...goneCopies(tries[0]?.gone, cur)]);
         const newer = recRev != null && (e.rev == null || recRev > e.rev);
         const there = cur;
+        const byRev: string[] = []; // parts where the value there stays for its later revision
         cur = normalizeStartup(
           merge3(from as Startup, mine, there, (path) => {
             const t = timeAt(times, pathKey(path));
+            if (!t && newer) byRev.push(pathKey(path));
             return t ? t > fieldTime(e, pathKey(path)) : newer;
           }),
         );
-        noteTimes(times, e, mine, from as Startup);
+        // Its times count where its values stayed, not where the value there won by revision (a later
+        // entry's time must not beat that value either).
+        const its: FieldTimes = new Map();
+        noteTimes(its, e, mine, from as Startup);
+        for (const [k, t] of its)
+          if (!byRev.some((p) => k === p || k.startsWith(p + SEP) || p.startsWith(k + SEP)) && t > (times.get(k) ?? "")) times.set(k, t);
         if (e.at && (!at || e.at > at)) at = e.at;
         took.push(tookOf(e));
         applied = true;
@@ -1935,6 +1942,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           pending.current.set(theirs.id, theirs);
           pendingRev.current.set(theirs.id, revMap[theirs.id] ?? null);
           unsure.current.delete(theirs.id);
+          // Nor is the copy last written, older than their copy, what a load may rebase this work on now.
+          written.current.delete(theirs.id);
         } else if (i >= 0) next[i] = theirs;
         else if (!pendingDel.current.has(theirs.id)) next = [theirs, ...next];
       }
@@ -2028,9 +2037,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // A save of ours that got no answer may be in their copy. If it is exactly their copy, or its
       // receipt says so, it went through: start from it. If that cannot be told, their values stay
       // where both sides changed, except those our saves carried (see ownBase).
-      const tries = unsure.current.get(id);
+      let tries = unsure.current.get(id);
       let { landed, unsureOnly } = settle(tries, theirs);
-      if (unsureOnly) ({ landed, unsureOnly } = settle(tries, theirs, await receiptsFor(id, tries)));
+      if (unsureOnly) {
+        const receipts = await receiptsFor(id, tries);
+        // Meanwhile a load may have confirmed the copy this tab last wrote (see above).
+        const w2 = written.current.get(id);
+        if (w2 && rebased(id, w2, readTaken(Date.now()))) {
+          rebasedTo.current.set(id, w2.data);
+          const left = notSettledBy(w2, unsure.current.get(id));
+          if (left.length) unsure.current.set(id, left);
+          else unsure.current.delete(id);
+          written.current.delete(id);
+        }
+        tries = unsure.current.get(id);
+        ({ landed, unsureOnly } = settle(tries, theirs, receipts));
+      }
       // If none of those later saves did, the copy a load replayed and saved went through: start from it.
       const replayed = replayedCopy(id, written.current, rebasedTo.current);
       rebasedTo.current.delete(id);
