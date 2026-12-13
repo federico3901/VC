@@ -1111,7 +1111,8 @@ export function replayJournal(
         for (const [k, t] of its) {
           // Whole only where neither it nor any of its values gave way to the value there (by revision or by time).
           if (!nearRev(k) && !gaveWay(k)) put(k, t);
-          else if (!byRev.some((p) => k === p || k.startsWith(p + SEP))) {
+          // (Where it or a part around it gave way, nothing within it stayed.)
+          else if (!upTo(k, lostAt) && !byRev.some((p) => k === p || k.startsWith(p + SEP))) {
             if (!kept) {
               // Its filled-in values and what it changed (a value it cleared too), where they stayed.
               const changed = new Set(changedPaths(from as Startup, mine).map(pathKey));
