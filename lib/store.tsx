@@ -352,10 +352,18 @@ function rebased(id: string, w: { at: string; data: Startup }, taken: Record<str
 }
 // The copy of the company `id` this tab wrote to the journal that a load replayed and saved (see
 // rebased), once it was found to be (`to`): the work typed since is an edit of it.
-function replayedCopy(id: string, written: Map<string, { at: string; data: Startup }>, to: Map<string, Startup>, taken?: Record<string, Taken>) {
+function replayedCopy(id: string, written: Map<string, Written>, to: Map<string, Startup>, taken?: Record<string, Taken>) {
   const w = written.get(id);
-  if (w && rebased(id, w, taken ?? readTaken(Date.now()))) to.set(id, w.data);
+  if (w && rebased(id, w, taken ?? readTaken(Date.now()))) to.set(id, w.to ?? w.data);
   return to.get(id);
+}
+// The copy of a company this tab last wrote to the journal (`data`, see rebased), when (`at`), and as
+// which write (`n`). Once a copy of the server's was merged into the work since, `to` is that copy
+// with it merged in too: should a load have replayed and saved `data`, the work is an edit of `to`.
+type Written = { at: string; data: Startup; n?: number; to?: Startup };
+function mergeIntoWritten(written: Map<string, Written>, id: string, merge: (d: Startup) => Startup) {
+  const w = written.get(id);
+  if (w) written.set(id, { ...w, to: normalizeStartup(merge(normalizeStartup(w.to ?? w.data))) });
 }
 // A load's save of the work it took over (`took`, see PendingEntry.took) was confirmed: so is each
 // entry's replay recorded in TAKEN (that very one: not a later replay of a newer copy of it).
@@ -587,6 +595,15 @@ function toApply(es: PendingEntry[], keepWork: boolean): { work: PendingEntry[];
 // A part of a company (see changedPaths) as a key of PendingEntry.fieldAt and of FieldTimes.
 const SEP = "\u001f";
 const pathKey = (path: string[]) => path.join(SEP);
+// `v` with each filled-in value replaced (identities kept): changedPaths(skeletonOf(v), v) names the parts of `v` filled in.
+const skeletonOf = (v: unknown): unknown =>
+  Array.isArray(v)
+    ? v.map(skeletonOf)
+    : v && typeof v === "object"
+      ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, (k === "id" || k === "key" || k === "rid") && typeof x === "string" ? x : skeletonOf(x)]))
+      : v === "" || v == null
+        ? v
+        : "\u0000blank";
 type FieldTimes = Map<string, string>;
 /** The latest time in `times` for the part `p` (its own, or that of a part within it or around it). */
 function timeAt(times: FieldTimes | Record<string, string>, p: string): string {
@@ -1070,11 +1087,27 @@ export function replayJournal(
           }),
         );
         // Its times count where its values stayed, not where the value there won by revision (a later
-        // entry's time must not beat that value either).
+        // entry's time must not beat that value either). A time on a whole part holding such a value
+        // (e.g. a metric set in one stroke) goes on the values within it this work filled in and kept.
         const its: FieldTimes = new Map();
         noteTimes(its, e, mine, from as Startup);
-        for (const [k, t] of its)
-          if (!byRev.some((p) => k === p || k.startsWith(p + SEP) || p.startsWith(k + SEP)) && t > (times.get(k) ?? "")) times.set(k, t);
+        const nearRev = (k: string) => byRev.some((p) => k === p || k.startsWith(p + SEP) || p.startsWith(k + SEP));
+        const put = (k: string, t: string) => {
+          if (t > (times.get(k) ?? "")) times.set(k, t);
+        };
+        let kept: string[] | null = null;
+        for (const [k, t] of its) {
+          if (!nearRev(k)) put(k, t);
+          else if (!byRev.some((p) => k === p || k.startsWith(p + SEP))) {
+            if (!kept) {
+              const lost = changedPaths(cur, mine).map(pathKey);
+              kept = changedPaths(skeletonOf(mine) as Startup, mine)
+                .map(pathKey)
+                .filter((x) => !lost.some((q) => x === q || x.startsWith(q + SEP) || q.startsWith(x + SEP)));
+            }
+            for (const x of kept) if (x.startsWith(k + SEP) && !nearRev(x)) put(x, t);
+          }
+        }
         if (e.at && (!at || e.at > at)) at = e.at;
         took.push(tookOf(e));
         applied = true;
@@ -1345,7 +1378,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const syncedAtLoad = useRef<string | null>(null); // SYNCED when this page loaded
   // The copy this tab last wrote to the journal per company (see rebased), and the companies this
   // page's load saves as new, with their GONE_MADE marks, dropped once that save is confirmed.
-  const written = useRef(new Map<string, { at: string; data: Startup; n?: number }>());
+  const written = useRef(new Map<string, Written>());
   const rebasedTo = useRef(new Map<string, Startup>()); // see replayedCopy
   const dropMade = useRef(new Map<string, string[]>());
   // Counts the copies written to the journal (`n` in written); per save, the count when it was made
@@ -1406,8 +1439,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // edit of that copy, not of the older one this work started from.
         const w = written.current.get(id);
         if (w && rebased(id, w, (taken ??= readTaken(Date.now())))) {
-          pending.current.set(id, w.data);
-          rebasedTo.current.set(id, w.data);
+          pending.current.set(id, w.to ?? w.data);
+          rebasedTo.current.set(id, w.to ?? w.data);
           // Its saves with no answer so far, and the one on its way, made before that copy was written
           // carried no newer copy than that one: settled by it (see notSettledBy).
           const left = notSettledBy(w, unsure.current.get(id));
@@ -1942,8 +1975,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           pending.current.set(theirs.id, theirs);
           pendingRev.current.set(theirs.id, revMap[theirs.id] ?? null);
           unsure.current.delete(theirs.id);
-          // Nor is the copy last written, older than their copy, what a load may rebase this work on now.
-          written.current.delete(theirs.id);
+          // Nor is the copy last written, older than their copy, alone what a load may rebase this work on now.
+          mergeIntoWritten(written.current, theirs.id, (d) =>
+            unsureOnly ? merge3(ownBase(base, theirs, sentCopies(triesFor.get(theirs.id), theirs)) as Startup, theirs, d) : merge3(base, d, theirs),
+          );
         } else if (i >= 0) next[i] = theirs;
         else if (!pendingDel.current.has(theirs.id)) next = [theirs, ...next];
       }
@@ -2028,7 +2063,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // answer so far made before it carried no newer copy, it settles them.
       const w = written.current.get(id);
       if (w && rebased(id, w, readTaken(Date.now()))) {
-        rebasedTo.current.set(id, w.data);
+        rebasedTo.current.set(id, w.to ?? w.data);
         const left = notSettledBy(w, unsure.current.get(id));
         if (left.length) unsure.current.set(id, left);
         else unsure.current.delete(id);
@@ -2044,7 +2079,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // Meanwhile a load may have confirmed the copy this tab last wrote (see above).
         const w2 = written.current.get(id);
         if (w2 && rebased(id, w2, readTaken(Date.now()))) {
-          rebasedTo.current.set(id, w2.data);
+          rebasedTo.current.set(id, w2.to ?? w2.data);
           const left = notSettledBy(w2, unsure.current.get(id));
           if (left.length) unsure.current.set(id, left);
           else unsure.current.delete(id);
@@ -2076,8 +2111,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         pendingRev.current.set(id, typeof json.rev === "number" ? json.rev : null);
       }
       unsure.current.delete(id);
-      // Nor is the copy last written, older than their copy, what a load may rebase this work on now.
-      written.current.delete(id);
+      // Nor is the copy last written, older than their copy, alone what a load may rebase this work on now.
+      mergeIntoWritten(written.current, id, (d) =>
+        unsureOnly ? merge3(ownBase(from, theirs, sentCopies(tries, theirs)) as Startup, theirs, d) : merge3(from, d, theirs),
+      );
       latest.current = latest.current.map((x) => (x.id === id ? merged : x));
       // An update made here but not yet rendered (e.g. a Notion sync) is merged in, not replaced.
       setStartups((all) => all.map((x) => (x.id !== id ? x : x === mine ? merged : normalizeStartup(merge3(mine, x, merged)))));
