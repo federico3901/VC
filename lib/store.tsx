@@ -2054,6 +2054,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         pendingRev.current.set(id, typeof json.rev === "number" ? json.rev : null);
       }
       unsure.current.delete(id);
+      // Nor is the copy last written, older than their copy, what a load may rebase this work on now.
+      written.current.delete(id);
       latest.current = latest.current.map((x) => (x.id === id ? merged : x));
       // An update made here but not yet rendered (e.g. a Notion sync) is merged in, not replaced.
       setStartups((all) => all.map((x) => (x.id !== id ? x : x === mine ? merged : normalizeStartup(merge3(mine, x, merged)))));
