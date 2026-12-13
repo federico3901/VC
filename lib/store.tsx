@@ -963,7 +963,11 @@ export function replayJournal(
     let at: string | undefined;
     let applied = false;
     const took: Took[] = [];
+    // Work left out only because the company was gone (see below), with the copy its save that went
+    // through carried; and the revision of the copy the work that re-created it started from.
     const skipped: PendingEntry[] = [];
+    const wentFrom = new Map<PendingEntry, Startup>();
+    let recRev: number | null = null;
     for (const e of apply.work) {
       if (e.kind !== "save" || !e.data) continue;
       const mine = normalizeStartup(e.data);
@@ -994,8 +998,14 @@ export function replayJournal(
       if (went === true) {
         if (!cur) {
           // Deleted after it went through: stays deleted, unless edited after it left, recently.
-          if (!fresh || same(mine, sentCopy)) continue;
+          if (same(mine, sentCopy)) continue;
+          if (!fresh) {
+            skipped.push(e);
+            wentFrom.set(e, sentCopy);
+            continue;
+          }
           cur = mine;
+          recRev = e.rev ?? null;
           noteTimes(times, e, mine);
         } else {
           // Only what was edited after it left is still to apply.
@@ -1020,6 +1030,7 @@ export function replayJournal(
           continue;
         }
         cur = mine;
+        recRev = e.rev ?? null;
         noteTimes(times, e, mine);
       } else {
         const unchanged = srv != null && e.rev != null && srvRev === e.rev;
@@ -1036,13 +1047,27 @@ export function replayJournal(
       applied = true;
     }
     // Work left out above only because the company was gone, when later work of this load brought it
-    // back (a copy with its notes): it goes there, as it would have had it been made after that work.
+    // back (a copy with its notes): it goes there, as old or unsure work goes on a server copy. Where
+    // both changed a part, the value there stays if typed later, or (not timed) if it comes from a copy
+    // of a later revision than this work's (e.g. a teammate's change the work bringing it back showed).
     if (cur && skipped.length)
       for (const e of skipped) {
         const mine = normalizeStartup(e.data);
         const own = new Set([...marks(e.base), ...marks(mine)]);
         if (!marks(cur).some((m) => own.has(m))) continue;
-        cur = normalizeStartup(mergeTimed(normalizeStartup(e.base), mine, cur, e, times));
+        const tries = triesOf(e);
+        const sent = wentFrom.get(e);
+        let from: unknown = sent ?? normalizeStartup(e.base);
+        if (tries.length && !sent) from = ownBase(from, cur, [...tries.map((t) => (t.data ? normalizeStartup(t.data) : mine)), ...goneCopies(tries[0]?.gone, cur)]);
+        const newer = recRev != null && (e.rev == null || recRev > e.rev);
+        const there = cur;
+        cur = normalizeStartup(
+          merge3(from as Startup, mine, there, (path) => {
+            const t = timeAt(times, pathKey(path));
+            return t ? t > fieldTime(e, pathKey(path)) : newer;
+          }),
+        );
+        noteTimes(times, e, mine, from as Startup);
         if (e.at && (!at || e.at > at)) at = e.at;
         took.push(tookOf(e));
         applied = true;
@@ -1320,6 +1345,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // (a save made after a copy was written may carry more than it: see persist).
   const writes = useRef(0);
   const attemptAt = useRef(new WeakMap<Attempt, number>());
+  // The saves of `tries` the copy `w` (a load replayed and saved it, see rebased) does not settle: made
+  // after it was written (e.g. a retry carrying a merge with a teammate's copy) and carrying another copy.
+  const notSettledBy = (w: { data: Startup; n?: number }, tries: Attempt[] | undefined) => {
+    const json = JSON.stringify(w.data);
+    return (tries ?? []).filter((a) => !((attemptAt.current.get(a) ?? Infinity) < (w.n ?? -Infinity) || a.body === json));
+  };
   const madeAt = useRef(new Map<string, number>()); // companies created in this tab without the server: when
   const who = useRef<string | null>(null); // the signed-in account, from the initial load
   const journaling = useRef(false); // on with Supabase, also while it could not be reached at load
@@ -1370,13 +1401,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (w && rebased(id, w, (taken ??= readTaken(Date.now())))) {
           pending.current.set(id, w.data);
           rebasedTo.current.set(id, w.data);
-          // Its saves with no answer so far, and the one on its way if made before that copy was written
-          // (not, e.g., a retry carrying a merge with a teammate's copy), carried no newer copy than that
-          // one: settled by it.
-          unsure.current.delete(id);
+          // Its saves with no answer so far, and the one on its way, made before that copy was written
+          // carried no newer copy than that one: settled by it (see notSettledBy).
+          const left = notSettledBy(w, unsure.current.get(id));
+          if (left.length) unsure.current.set(id, left);
+          else unsure.current.delete(id);
           const going = inflight.current.get(id);
-          if (going && ((attemptAt.current.get(going) ?? Infinity) < (w.n ?? -Infinity) || going.body === JSON.stringify(w.data)))
-            settledTries.current.add(going);
+          if (going && !notSettledBy(w, [going]).length) settledTries.current.add(going);
         }
         written.current.set(id, { at: editedAt.current.get(id) ?? now, data, n: ++writes.current });
         const base = pending.current.get(id) ?? null;
@@ -1875,7 +1906,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const replayedFor = new Map<string, Startup>();
     for (const t of taken ? ours : []) {
       const w = written.current.get(t.id);
-      if (w && rebased(t.id, w, taken!)) triesFor.delete(t.id);
+      if (w && rebased(t.id, w, taken!)) {
+        const left = notSettledBy(w, triesFor.get(t.id));
+        if (left.length) triesFor.set(t.id, left);
+        else triesFor.delete(t.id);
+      }
       const c = replayedCopy(t.id, written.current, rebasedTo.current, taken);
       if (!c) continue;
       replayedFor.set(t.id, c);
@@ -1981,11 +2016,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       const theirs = normalizeStartup(json.data);
       // A load replayed and saved the copy this tab last wrote (see rebased): this tab's saves with no
-      // answer so far carried no newer copy, it settles them.
+      // answer so far made before it carried no newer copy, it settles them.
       const w = written.current.get(id);
       if (w && rebased(id, w, readTaken(Date.now()))) {
         rebasedTo.current.set(id, w.data);
-        unsure.current.delete(id);
+        const left = notSettledBy(w, unsure.current.get(id));
+        if (left.length) unsure.current.set(id, left);
+        else unsure.current.delete(id);
         written.current.delete(id);
       }
       // A save of ours that got no answer may be in their copy. If it is exactly their copy, or its
