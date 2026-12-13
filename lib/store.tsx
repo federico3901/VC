@@ -1087,21 +1087,22 @@ export function replayJournal(
           }),
         );
         // Its times count where its values stayed, not where the value there won by revision (a later
-        // entry's time must not beat that value either). A time on a whole part holding such a value
-        // (e.g. a metric set in one stroke) goes on the values within it this work changed and kept.
+        // entry's time must not beat that value either). A time on a whole part holding a value that gave
+        // way (e.g. a metric set in one stroke) goes on the values within it this work changed and kept.
         const its: FieldTimes = new Map();
         noteTimes(its, e, mine, from as Startup);
         const nearRev = (k: string) => byRev.some((p) => k === p || k.startsWith(p + SEP) || p.startsWith(k + SEP));
         const put = (k: string, t: string) => {
           if (t > (times.get(k) ?? "")) times.set(k, t);
         };
+        const lost = changedPaths(cur, mine).map(pathKey);
         let kept: string[] | null = null;
         for (const [k, t] of its) {
-          if (!nearRev(k)) put(k, t);
+          // Whole only where none of its values gave way to the value there (by revision or by time).
+          if (!nearRev(k) && !lost.some((p) => p.startsWith(k + SEP))) put(k, t);
           else if (!byRev.some((p) => k === p || k.startsWith(p + SEP))) {
             if (!kept) {
               const changed = changedPaths(from as Startup, mine).map(pathKey);
-              const lost = changedPaths(cur, mine).map(pathKey);
               kept = changedPaths(skeletonOf(mine) as Startup, mine)
                 .map(pathKey)
                 .filter(
