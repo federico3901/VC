@@ -595,6 +595,12 @@ function toApply(es: PendingEntry[], keepWork: boolean): { work: PendingEntry[];
 // A part of a company (see changedPaths) as a key of PendingEntry.fieldAt and of FieldTimes.
 const SEP = "\u001f";
 const pathKey = (path: string[]) => path.join(SEP);
+// Whether the part `x`, or a part around it, is in `set`.
+function upTo(x: string, set: Set<string>) {
+  if (set.has(x)) return true;
+  for (let i = x.lastIndexOf(SEP); i > 0; i = x.lastIndexOf(SEP, i - 1)) if (set.has(x.slice(0, i))) return true;
+  return false;
+}
 // `v` with each filled-in value replaced (identities kept): changedPaths(skeletonOf(v), v) names the parts of `v` filled in.
 const skeletonOf = (v: unknown): unknown =>
   Array.isArray(v)
@@ -1095,20 +1101,21 @@ export function replayJournal(
         const put = (k: string, t: string) => {
           if (t > (times.get(k) ?? "")) times.set(k, t);
         };
+        // The parts where the copy there differs from its copy, and the parts around them.
         const lost = changedPaths(cur, mine).map(pathKey);
+        const lostAt = new Set(lost);
+        const lostIn = new Set<string>();
+        for (const q of lost) for (let i = q.indexOf(SEP); i > 0; i = q.indexOf(SEP, i + 1)) lostIn.add(q.slice(0, i));
+        const gaveWay = (x: string) => upTo(x, lostAt) || lostIn.has(x);
         let kept: string[] | null = null;
         for (const [k, t] of its) {
-          // Whole only where none of its values gave way to the value there (by revision or by time).
-          if (!nearRev(k) && !lost.some((p) => p.startsWith(k + SEP))) put(k, t);
+          // Whole only where neither it nor any of its values gave way to the value there (by revision or by time).
+          if (!nearRev(k) && !gaveWay(k)) put(k, t);
           else if (!byRev.some((p) => k === p || k.startsWith(p + SEP))) {
             if (!kept) {
-              const changed = changedPaths(from as Startup, mine).map(pathKey);
-              kept = changedPaths(skeletonOf(mine) as Startup, mine)
-                .map(pathKey)
-                .filter(
-                  (x) =>
-                    changed.some((q) => x === q || x.startsWith(q + SEP)) && !lost.some((q) => x === q || x.startsWith(q + SEP) || q.startsWith(x + SEP)),
-                );
+              // Its filled-in values and what it changed (a value it cleared too), where they stayed.
+              const changed = new Set(changedPaths(from as Startup, mine).map(pathKey));
+              kept = [...new Set([...changedPaths(skeletonOf(mine) as Startup, mine).map(pathKey), ...changed])].filter((x) => upTo(x, changed) && !gaveWay(x));
             }
             for (const x of kept) if (x.startsWith(k + SEP) && !nearRev(x)) put(x, t);
           }
